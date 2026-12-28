@@ -10,73 +10,91 @@ namespace SharpES.Jit;
 internal sealed class CompiledOsrLoop
 {
     public readonly CompiledModule Module;
-    public readonly CompiledFunction Function;
+    public readonly ExecutionHandle Handle;
     public readonly uint LoopStart;
     public readonly uint LoopEnd;
     public readonly uint[] LiveRegs;
     public readonly RegKind[] RegKinds;
+    public readonly bool HasUnboxedRegs;
     public readonly bool UsesEpoch;
     public readonly uint CompiledEpoch;
     public readonly uint CompiledRealm;
+    public bool LastHadDeadline;
 
     public CompiledOsrLoop(
         CompiledModule module,
-        CompiledFunction function,
+        ExecutionHandle handle,
         uint loopStart,
         uint loopEnd,
         uint[] liveRegs,
         RegKind[] regKinds,
+        bool hasUnboxedRegs,
         bool usesEpoch,
         uint compiledEpoch,
-        uint compiledRealm)
+        uint compiledRealm,
+        bool lastHadDeadline)
     {
         Module = module;
-        Function = function;
+        Handle = handle;
         LoopStart = loopStart;
         LoopEnd = loopEnd;
         LiveRegs = liveRegs;
         RegKinds = regKinds;
+        HasUnboxedRegs = hasUnboxedRegs;
         UsesEpoch = usesEpoch;
         CompiledEpoch = compiledEpoch;
         CompiledRealm = compiledRealm;
+        LastHadDeadline = lastHadDeadline;
     }
 }
 
 internal sealed class CompiledJsFunction
 {
     public readonly CompiledModule Module;
-    public readonly CompiledFunction Function;
+    public readonly ExecutionHandle Handle;
     public readonly uint FuncIndex;
     public readonly uint ExpectedArgc;
     public readonly bool NeedsEnv;
     public readonly bool NeedsThis;
     public readonly uint ParamCount;
+    public readonly bool HasUnboxedRegs;
+    public readonly bool UsesHeap;
+    public readonly bool HasBackedge;
     public readonly bool UsesEpoch;
     public readonly uint CompiledEpoch;
     public readonly uint CompiledRealm;
+    public bool LastHadDeadline;
 
     public CompiledJsFunction(
         CompiledModule module,
-        CompiledFunction function,
+        ExecutionHandle handle,
         uint funcIndex,
         uint expectedArgc,
         bool needsEnv,
         bool needsThis,
         uint paramCount,
+        bool hasUnboxedRegs,
+        bool usesHeap,
+        bool hasBackedge,
         bool usesEpoch,
         uint compiledEpoch,
-        uint compiledRealm)
+        uint compiledRealm,
+        bool lastHadDeadline)
     {
         Module = module;
-        Function = function;
+        Handle = handle;
         FuncIndex = funcIndex;
         ExpectedArgc = expectedArgc;
         NeedsEnv = needsEnv;
         NeedsThis = needsThis;
         ParamCount = paramCount;
+        HasUnboxedRegs = hasUnboxedRegs;
+        UsesHeap = usesHeap;
+        HasBackedge = hasBackedge;
         UsesEpoch = usesEpoch;
         CompiledEpoch = compiledEpoch;
         CompiledRealm = compiledRealm;
+        LastHadDeadline = lastHadDeadline;
     }
 }
 
@@ -155,6 +173,26 @@ internal static class BytecodeJitCompiler
         if (instrs.Count > 256)
             return null;
 
+        // Reject static short-trip loops (e.g. `for (let i = 0; i < 4; i++)`):
+        // OSR entry/exit transfer cost exceeds executing a tiny constant trip count in the interpreter.
+        DecodedInstr lastInstr = instrs[instrs.Count - 1];
+        if (lastInstr.Op == LOOP_LT)
+        {
+            int constLimit = -1;
+            if (IsRhsImm(lastInstr.C, out int imm))
+                constLimit = imm;
+            else if (IsRhsConst(lastInstr.C, out uint lci) && lci < (uint)rt.Consts.Count && rt.Consts.Items[(int)lci].IsInt)
+                constLimit = rt.Consts.Items[(int)lci].AsInt;
+
+            if (constLimit >= 0 && constLimit < 24)
+            {
+                uint leftIdx = frame.Base + lastInstr.A;
+                JsValue leftCur = leftIdx < (uint)rt.Stack.Count ? rt.Stack.Items[(int)leftIdx] : JsValue.Undefined;
+                if (!leftCur.IsInt || leftCur.AsInt >= 0)
+                    return null;
+            }
+        }
+
         // Pass 1: validate every instruction, collect live registers, branch targets, and IC snapshots
         var regSet = new HashSet<uint>();
         var writtenRegs = new HashSet<uint>();
@@ -176,7 +214,7 @@ internal static class BytecodeJitCompiler
                     rt, frame, unit, firstSite, d, isOsr: true,
                     loopStart, loopEnd, pcToIdx,
                     regSet, writtenRegs, floatWrittenRegs, nonIntWrittenRegs, targetPcs,
-                    i, siteSnapshots, inlinedCalls, ref usesEpoch, out _))
+                    i, siteSnapshots, inlinedCalls, ref usesEpoch, out _, out _))
             {
                 return null;
             }
@@ -192,6 +230,7 @@ internal static class BytecodeJitCompiler
         var regKinds = new RegKind[liveRegs.Length];
         JsValue[] stack = rt.Stack.Items;
         uint baseReg = frame.Base;
+        bool hasUnboxedRegs = false;
 
         for (int i = 0; i < liveRegs.Length; i++)
         {
@@ -207,10 +246,12 @@ internal static class BytecodeJitCompiler
             if (cur.IsInt && !nonIntWrittenRegs.Contains(r) && !floatWrittenRegs.Contains(r))
             {
                 regKinds[i] = RegKind.Int32;
+                hasUnboxedRegs = true;
             }
             else if (cur.IsNumber && !nonIntWrittenRegs.Contains(r) && (cur.IsDouble || floatWrittenRegs.Contains(r)))
             {
                 regKinds[i] = RegKind.Float64;
+                hasUnboxedRegs = true;
             }
             else
             {
@@ -284,6 +325,14 @@ internal static class BytecodeJitCompiler
                 };
                 fn.BufStoreI64(HeapBuf, slotOff, boxed);
             }
+            // Pack backedge trip count into bits 32..61 on normal exit (ret >= 0)
+            // so MicroJitTier can detect and permanently reject short-trip loops (including while-loops).
+            ValI64 retVal = fn.LoadLocal(ctx.LocRetPc);
+            fn.If(fn.GeS(retVal, fn.ConstI64(0)), () =>
+            {
+                ValI64 trips = fn.Sub(fn.ArgI64(1), fn.ToI64(fn.LoadLocal(ctx.LocFuel)));
+                fn.StoreLocal(ctx.LocRetPc, fn.Or(retVal, fn.Shl(trips, fn.ConstI64(32))));
+            });
             fn.Return(fn.LoadLocal(ctx.LocRetPc));
 
             var irModule = mb.Build(verify: true);
@@ -294,16 +343,26 @@ internal static class BytecodeJitCompiler
                 CodeArena = codeArena
             });
 
+            bool hasDeadline = rt.DeadlineTicks != 0;
+            int fuelLimit = (hasDeadline ? 50_000 : 10_000_000) + 1024;
+            ExecutionHandle handle = compiled.CreateHandle("osr_loop", new ExecutionOptions
+            {
+                Fuel = fuelLimit,
+                MaxRecursionDepth = 64
+            });
+
             return new CompiledOsrLoop(
                 compiled,
-                compiled.GetFunction("osr_loop"),
+                handle,
                 loopStart,
                 loopEnd,
                 liveRegs,
                 regKinds,
+                hasUnboxedRegs,
                 usesEpoch,
                 rt.Epoch,
-                rt.Realm);
+                rt.Realm,
+                hasDeadline);
         }
         catch
         {
@@ -316,8 +375,10 @@ internal static class BytecodeJitCompiler
     public static CompiledJsFunction? TryCompileFunction(
         JsRuntime rt,
         uint funcIndex,
+        uint callBase,
         uint argc,
-        CodeArena codeArena)
+        CodeArena codeArena,
+        bool forceBoxed = false)
     {
         FuncInfo fnInfo = rt.Funcs.Items[(int)funcIndex];
         if (fnInfo.Start == NIL || fnInfo.Generator || fnInfo.AsyncFn ||
@@ -357,6 +418,7 @@ internal static class BytecodeJitCompiler
             pcToIdx[instrs[i].Pc] = i;
 
         bool seenHeapWrite = false;
+        bool usesHeap = false;
         bool hasBackedge = false;
         Frame dummyFrame = default;
 
@@ -367,10 +429,13 @@ internal static class BytecodeJitCompiler
                     rt, dummyFrame, unit, firstSite, d, isOsr: false,
                     startPc, endPc, pcToIdx,
                     regSet, writtenRegs, floatWrittenRegs, nonIntWrittenRegs, targetPcs,
-                    i, siteSnapshots, inlinedCalls, ref usesEpoch, out bool writesHeap))
+                    i, siteSnapshots, inlinedCalls, ref usesEpoch, out bool writesHeap, out bool instrUsesHeap))
             {
                 return null;
             }
+
+            if (instrUsesHeap)
+                usesHeap = true;
 
             // Detect backward jumps (if a loop exists AND heap writes exist, let OSR handle it cleanly!)
             if ((d.Op == LOOP_LT) ||
@@ -415,6 +480,39 @@ internal static class BytecodeJitCompiler
             regKinds[i] = RegKind.Boxed;
         }
 
+        bool hasUnboxedRegs = false;
+        if (!forceBoxed)
+        {
+            // Specialize read-only numeric parameters from live call-site argument types
+            JsValue[] stack = rt.Stack.Items;
+            for (uint p = 0; p < paramCount; p++)
+            {
+                uint r = 5 + p;
+                if (writtenRegs.Contains(r)) continue;
+                uint argIdxStack = callBase + 2 + p;
+                if (argIdxStack >= (uint)rt.Stack.Count) continue;
+                JsValue arg = stack[(int)argIdxStack];
+                int slot = regToSlot[r];
+                if (arg.IsInt)
+                {
+                    regKinds[slot] = RegKind.Int32;
+                    hasUnboxedRegs = true;
+                }
+                else if (arg.IsDouble)
+                {
+                    regKinds[slot] = RegKind.Float64;
+                    hasUnboxedRegs = true;
+                }
+            }
+
+            // In pure straight-line basic-block functions (no branches/loops), also specialize numeric
+            // intermediate registers using a sound monotone lattice (Unset -> Int32 -> Float64 -> Boxed).
+            if (!hasBackedge && targetPcs.Count == 0)
+            {
+                hasUnboxedRegs |= InferStraightLineRegKinds(rt, instrs, paramCount, regToSlot, regKinds);
+            }
+        }
+
         try
         {
             var mb = new IrModuleBuilder();
@@ -431,9 +529,16 @@ internal static class BytecodeJitCompiler
                 siteSnapshots, inlinedCalls,
                 dummyFuel, fn.ConstI32(0));
 
-            // Initialize all locals to Undefined, then load passed args
+            // Initialize all locals to safe defaults, then load & guard passed args
             for (int i = 0; i < liveRegs.Length; i++)
-                fn.StoreLocal(ctx.LocI64[i], fn.ConstI64(UNDEFINED_BITS_I64));
+            {
+                switch (regKinds[i])
+                {
+                    case RegKind.Int32: fn.StoreLocal(ctx.LocI32[i], fn.ConstI32(0)); break;
+                    case RegKind.Float64: fn.StoreLocal(ctx.LocF64[i], fn.ConstF64(0.0)); break;
+                    default: fn.StoreLocal(ctx.LocI64[i], fn.ConstI64(UNDEFINED_BITS_I64)); break;
+                }
+            }
 
             int argIdx = 0;
             if (needsEnv)
@@ -441,7 +546,24 @@ internal static class BytecodeJitCompiler
             if (needsThis)
                 fn.StoreLocal(ctx.LocI64[regToSlot[2]], fn.ArgI64(argIdx++));
             for (uint p = 0; p < paramCount; p++)
-                fn.StoreLocal(ctx.LocI64[regToSlot[5 + p]], fn.ArgI64(argIdx++));
+            {
+                int slot = regToSlot[5 + p];
+                ValI64 argBits = fn.ArgI64(argIdx++);
+                switch (regKinds[slot])
+                {
+                    case RegKind.Int32:
+                        fn.If(fn.Eq(IsInt(fn, argBits), fn.ConstI32(0)), () => fn.Jump(ctx.LblExit));
+                        fn.StoreLocal(ctx.LocI32[slot], fn.ToI32(argBits));
+                        break;
+                    case RegKind.Float64:
+                        fn.If(fn.Eq(IsNumber(fn, argBits), fn.ConstI32(0)), () => fn.Jump(ctx.LblExit));
+                        fn.StoreLocal(ctx.LocF64[slot], UnboxCheckedNumberToF64(fn, argBits, ctx.ScratchF64));
+                        break;
+                    default:
+                        fn.StoreLocal(ctx.LocI64[slot], argBits);
+                        break;
+                }
+            }
 
             EmitInstructions(ctx, instrs, targetPcs, pcToIdx);
 
@@ -460,22 +582,240 @@ internal static class BytecodeJitCompiler
                 CodeArena = codeArena
             });
 
+            bool hasDeadline = rt.DeadlineTicks != 0;
+            ExecutionHandle handle = compiled.CreateHandle("js_fn", new ExecutionOptions
+            {
+                Fuel = hasDeadline ? 100_000 : 10_000_000,
+                MaxRecursionDepth = 64,
+                SuppressGcTransition = !hasBackedge
+            });
+
             return new CompiledJsFunction(
                 compiled,
-                compiled.GetFunction("js_fn"),
+                handle,
                 funcIndex,
                 paramCount,
                 needsEnv,
                 needsThis,
                 paramCount,
+                hasUnboxedRegs,
+                usesHeap,
+                hasBackedge,
                 usesEpoch,
                 rt.Epoch,
-                rt.Realm);
+                rt.Realm,
+                hasDeadline);
         }
         catch
         {
             return null;
         }
+    }
+
+    private static bool InferStraightLineRegKinds(
+        JsRuntime rt,
+        List<DecodedInstr> instrs,
+        uint paramCount,
+        Dictionary<uint, int> regToSlot,
+        RegKind[] regKinds)
+    {
+        // Lattice values per live slot: 0 = Unset, 1 = Int32, 2 = Float64, 3 = Boxed
+        int n = regKinds.Length;
+        var lat = new byte[n];
+        var defined = new bool[n];
+
+        for (int i = 0; i < n; i++)
+        {
+            if (regKinds[i] == RegKind.Int32) { lat[i] = 1; defined[i] = true; }
+            else if (regKinds[i] == RegKind.Float64) { lat[i] = 2; defined[i] = true; }
+        }
+        foreach (var kv in regToSlot)
+        {
+            if (kv.Key < 5 + paramCount)
+            {
+                defined[kv.Value] = true;
+                if (lat[kv.Value] == 0) lat[kv.Value] = 3;
+            }
+        }
+
+        // First scan: any register read before its first write must stay Boxed (holds Undefined).
+        for (int i = 0; i < instrs.Count; i++)
+        {
+            DecodedInstr d = instrs[i];
+            uint op = d.Op;
+            void CheckRead(uint reg)
+            {
+                if (regToSlot.TryGetValue(reg, out int s) && !defined[s])
+                    lat[s] = 3;
+            }
+            if (op >= BIN && op < UN)
+            {
+                CheckRead(d.B);
+                if (IsRhsReg(d.C, out uint rr)) CheckRead(rr);
+                defined[regToSlot[d.A]] = true;
+            }
+            else if (op == MOV || op == UN || op == AS_NUM || op == UPDATE)
+            {
+                CheckRead(d.B);
+                defined[regToSlot[d.A]] = true;
+            }
+            else if (op == LOAD)
+            {
+                defined[regToSlot[d.A]] = true;
+            }
+            else if (op == STEP_LOCAL)
+            {
+                CheckRead(d.A);
+                defined[regToSlot[d.A]] = true;
+            }
+            else if (op == GET)
+            {
+                CheckRead(d.B);
+                defined[regToSlot[d.A]] = true;
+            }
+            else if (op == INDEX)
+            {
+                CheckRead(d.B);
+                CheckRead(d.C);
+                defined[regToSlot[d.A]] = true;
+            }
+            else if (op == SCOPED || op == TOP)
+            {
+                defined[regToSlot[d.A]] = true;
+            }
+            else if (op == CLEAR)
+            {
+                for (uint k = 0; k < d.B; k++)
+                {
+                    int s = regToSlot[d.A + k];
+                    lat[s] = 3;
+                    defined[s] = true;
+                }
+            }
+            else if (op == RET || op == CHECK)
+            {
+                CheckRead(d.A);
+            }
+            else if (op == PUT)
+            {
+                CheckRead(d.A);
+                CheckRead(d.B);
+            }
+            else if (op == SETINDEX)
+            {
+                CheckRead(d.A);
+                CheckRead(d.B);
+                CheckRead(d.C);
+            }
+            else if (op == SET_SCOPED || op == SET_TOP)
+            {
+                CheckRead(d.A);
+            }
+        }
+
+        static byte Join(byte cur, byte incoming)
+        {
+            if (cur == 0) return incoming;
+            if (cur == 3 || incoming == 3) return 3;
+            return cur > incoming ? cur : incoming;
+        }
+
+        byte RhsKind(uint c)
+        {
+            if (IsRhsReg(c, out uint rr)) return lat[regToSlot[rr]];
+            if (IsRhsImm(c, out _)) return 1;
+            if (IsRhsConst(c, out uint ci) && ci < (uint)rt.Consts.Count)
+            {
+                JsValue cv = rt.Consts.Items[(int)ci];
+                if (cv.IsInt) return 1;
+                if (cv.IsDouble) return 2;
+            }
+            return 3;
+        }
+
+        // Fixed-point propagation (converges in <= 3 passes for straight-line code)
+        bool changed = true;
+        for (int pass = 0; pass < 8 && changed; pass++)
+        {
+            changed = false;
+            for (int i = 0; i < instrs.Count; i++)
+            {
+                DecodedInstr d = instrs[i];
+                uint op = d.Op;
+                if (op == RET || op == CHECK || op == PUT || op == SETINDEX || op == SET_SCOPED || op == SET_TOP || op == CLEAR)
+                    continue;
+                if (!regToSlot.TryGetValue(d.A, out int dstSlot))
+                    continue;
+
+                byte prod = 3;
+                if (op >= BIN && op < UN)
+                {
+                    uint k = op - BIN;
+                    if (k == 3)
+                    {
+                        prod = 2; // division always produces F64
+                    }
+                    else if (k is 6 or 7 or 9 or 10 or 11)
+                    {
+                        prod = 1; // bitwise ops always produce I32
+                    }
+                    else if (k is 0 or 1 or 2 or 4)
+                    {
+                        byte lk = lat[regToSlot[d.B]];
+                        byte rk = RhsKind(d.C);
+                        if (lk == 1 && rk == 1) prod = 1;
+                        else if ((lk is 1 or 2) && (rk is 1 or 2)) prod = 2;
+                        else prod = 3;
+                    }
+                    else
+                    {
+                        prod = 3; // comparisons produce Bool, >>> can exceed I32
+                    }
+                }
+                else if (op == LOAD)
+                {
+                    uint ci = d.B | (d.C << 8);
+                    JsValue cv = rt.Consts.Items[(int)ci];
+                    prod = cv.IsInt ? (byte)1 : cv.IsDouble ? (byte)2 : (byte)3;
+                }
+                else if (op == MOV || op == AS_NUM)
+                {
+                    byte sk = lat[regToSlot[d.B]];
+                    prod = sk == 0 ? (byte)3 : sk;
+                }
+                else if (op == UN)
+                {
+                    if (d.C == 3) prod = 1;
+                    else if (d.C is 0 or 1)
+                    {
+                        byte sk = lat[regToSlot[d.B]];
+                        prod = sk == 2 ? (byte)2 : sk == 1 ? (byte)2 : (byte)3;
+                    }
+                    else prod = 3;
+                }
+                else if (op == STEP_LOCAL)
+                {
+                    byte sk = lat[dstSlot];
+                    prod = sk is 1 or 2 ? sk : (byte)3;
+                }
+
+                byte next = Join(lat[dstSlot], prod);
+                if (next != lat[dstSlot])
+                {
+                    lat[dstSlot] = next;
+                    changed = true;
+                }
+            }
+        }
+
+        bool anyUnboxed = false;
+        for (int i = 0; i < n; i++)
+        {
+            if (lat[i] == 1) { regKinds[i] = RegKind.Int32; anyUnboxed = true; }
+            else if (lat[i] == 2) { regKinds[i] = RegKind.Float64; anyUnboxed = true; }
+            else regKinds[i] = RegKind.Boxed;
+        }
+        return anyUnboxed;
     }
 
     // -- Pass 1: Validation, Live Register Collection & IC Snapshotting ---------------------------
@@ -499,9 +839,11 @@ internal static class BytecodeJitCompiler
         Dictionary<int, SiteSnapshot> siteSnapshots,
         Dictionary<int, InlinedCallInfo> inlinedCalls,
         ref bool usesEpoch,
-        out bool writesHeap)
+        out bool writesHeap,
+        out bool usesHeap)
     {
         writesHeap = false;
+        usesHeap = false;
         uint op = d.Op;
 
         if ((op >= BIN && op < UN) || op == JFCMP)
@@ -644,6 +986,7 @@ internal static class BytecodeJitCompiler
                     if (site >= (uint)rt.Sites.Count) return false;
                     regSet.Add(d.A);
                     regSet.Add(d.B);
+                    usesHeap = true;
                     if (op == GET) writtenRegs.Add(d.A);
                     else writesHeap = true;
 
@@ -657,9 +1000,36 @@ internal static class BytecodeJitCompiler
 
             case INDEX:
             case SETINDEX:
+                if (isOsr)
+                {
+                    // Pre-check live operands before compiling: reject non-array targets (strings, plain objects),
+                    // frozen arrays on write, out-of-bounds indices, and EMPTY slots (array-fill/append loops)
+                    // so we never compile a loop guaranteed to bail out immediately on EmitIndex.
+                    uint objSlot = frame.Base + d.B;
+                    uint keySlot = frame.Base + d.C;
+                    if (objSlot >= (uint)rt.Stack.Count || keySlot >= (uint)rt.Stack.Count)
+                        return false;
+
+                    JsValue obj = rt.Stack.Items[(int)objSlot];
+                    JsValue key = rt.Stack.Items[(int)keySlot];
+                    if (!obj.IsObject || !key.IsInt)
+                        return false;
+
+                    uint hi32 = (uint)(rt.Heap.Items[(int)obj.Ix] >> 32);
+                    uint mask = op == INDEX ? 0xFFu : 0x08FFu;
+                    if ((hi32 & mask) != CLASS_ARRAY)
+                        return false;
+
+                    int k = key.AsInt;
+                    uint listIx = (uint)rt.Heap.Items[(int)(obj.Ix + 1)];
+                    uint cap = (uint)rt.Heap.Items[(int)listIx];
+                    if ((uint)k >= cap || rt.Heap.Items[(int)(listIx + 1 + (uint)k)] == JsValue.Empty.Bits)
+                        return false;
+                }
                 regSet.Add(d.A);
                 regSet.Add(d.B);
                 regSet.Add(d.C);
+                usesHeap = true;
                 if (op == INDEX) writtenRegs.Add(d.A);
                 else writesHeap = true;
                 return true;
@@ -667,12 +1037,14 @@ internal static class BytecodeJitCompiler
             case SCOPED:
                 regSet.Add(1);
                 regSet.Add(d.A);
+                usesHeap = true;
                 writtenRegs.Add(d.A);
                 return true;
 
             case SET_SCOPED:
                 regSet.Add(1);
                 regSet.Add(d.A);
+                usesHeap = true;
                 writesHeap = true;
                 return true;
 
@@ -686,6 +1058,7 @@ internal static class BytecodeJitCompiler
                     if (op == TOP ? hit.Accessor : !hit.Writable) return false;
                     if ((d.C & 127u) != 0) regSet.Add(1);
                     regSet.Add(d.A);
+                    usesHeap = true;
                     if (op == TOP) writtenRegs.Add(d.A);
                     else writesHeap = true;
                     return true;
@@ -698,6 +1071,7 @@ internal static class BytecodeJitCompiler
                     if (!isOsr) return false; // Tier 1A only compiles leaf/non-call functions
                     if (!TryAnalyzeInlinedCall(rt, frame, firstSite, d, regSet, writtenRegs, out InlinedCallInfo info, out bool callWritesHeap))
                         return false;
+                    usesHeap = true;
                     if (info.UsesEpoch) usesEpoch = true;
                     if (callWritesHeap) writesHeap = true;
                     inlinedCalls[instrIndex] = info;
@@ -1016,6 +1390,19 @@ internal static class BytecodeJitCompiler
             if (IsOsr)
             {
                 Fn.StoreLocal(LocRetPc, Fn.ConstI64(OSR_BAIL_SPILL | bailPc));
+                Fn.Jump(LblExit);
+            }
+            else
+            {
+                Fn.Jump(LblExit);
+            }
+        }
+
+        public void EmitStructuralBailout(uint bailPc)
+        {
+            if (IsOsr)
+            {
+                Fn.StoreLocal(LocRetPc, Fn.ConstI64(OSR_BAIL_NOREOPT | bailPc));
                 Fn.Jump(LblExit);
             }
             else
@@ -1741,7 +2128,7 @@ internal static class BytecodeJitCompiler
         bool isGet = d.Op == INDEX;
 
         ValI64 objBits = ctx.ReadRegBoxed(d.B);
-        fn.If(fn.Eq(IsObject(fn, objBits), fn.ConstI32(0)), () => ctx.EmitBailout(d.Pc));
+        fn.If(fn.Eq(IsObject(fn, objBits), fn.ConstI32(0)), () => ctx.EmitStructuralBailout(d.Pc));
         ValI32 keyI32 = ctx.ReadRegAsI32(d.C, d.Pc);
 
         ValI32 objIx = fn.ToI32(objBits);
@@ -1751,17 +2138,17 @@ internal static class BytecodeJitCompiler
         // For INDEX: check class == CLASS_ARRAY.
         // For SETINDEX: check class == CLASS_ARRAY AND (hdr & HF_FROZEN_ELEMS) == 0 (bit 11 in hi32 = 0x0800)!
         ValI32 mask = fn.ConstI32(isGet ? 0xFF : 0x08FF);
-        fn.If(fn.Ne(fn.And(hi32, mask), fn.ConstI32(CLASS_ARRAY)), () => ctx.EmitBailout(d.Pc));
+        fn.If(fn.Ne(fn.And(hi32, mask), fn.ConstI32(CLASS_ARRAY)), () => ctx.EmitStructuralBailout(d.Pc));
 
         ValI32 listIx = HeapLoadLow32(fn, fn.Add(objIx, fn.ConstI32(1)));
         ValI32 cap = HeapLoadLow32(fn, listIx);
         // Unsigned bounds check: catches negative indices AND >= cap in 1 compare!
-        fn.If(fn.Eq(fn.LtU(keyI32, cap), fn.ConstI32(0)), () => ctx.EmitBailout(d.Pc));
+        fn.If(fn.Eq(fn.LtU(keyI32, cap), fn.ConstI32(0)), () => ctx.EmitStructuralBailout(d.Pc));
 
         ValI32 elemWord = fn.Add(fn.Add(listIx, fn.ConstI32(1)), keyI32);
         ValI64 cur = HeapLoadWord(fn, elemWord);
         // Hole check: bail if element is EMPTY
-        fn.If(IsEmpty(fn, cur), () => ctx.EmitBailout(d.Pc));
+        fn.If(IsEmpty(fn, cur), () => ctx.EmitStructuralBailout(d.Pc));
 
         if (isGet)
         {

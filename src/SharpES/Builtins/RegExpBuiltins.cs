@@ -17,6 +17,12 @@ public static class RegExpBuiltins
     private const int RxMaxPatternLen = 33_554_432;
     private const ulong RxMaxResults = 4_194_304;
 
+    private static readonly RegExpOptions NoJitRegExpOptions = RegExpOptions.Default with
+    {
+        DisableIlCompilation = true,
+        DisableMicroJitCompilation = true,
+    };
+
     private static readonly Def[] RxProtoDefs =
     [
         new("exec", 1, 1),
@@ -472,7 +478,9 @@ public static class RegExpBuiltins
         RegExp engine;
         try
         {
-            engine = new RegExp(pattern, flags);
+            engine = rt.Options.EnableJit
+                ? new RegExp(pattern, flags)
+                : new RegExp(pattern, flags, NoJitRegExpOptions);
         }
         catch (RegExpSyntaxException ex)
         {

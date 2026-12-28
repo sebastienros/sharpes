@@ -25,38 +25,59 @@ internal sealed class MicroJitTier : IDisposable
 {
     internal const int MaxRegSlots = 127;
 
+    internal const byte StateProfiling = 0;
+    internal const byte StateCompiled = 1;
+    internal const byte StateRejected = 2;
+
+    private const int MinCompileRemainingTrips = 16;
+    private const int MinCompiledEntryTrips = 8;
+    private const byte MaxShortTripMisses = 4;
+    private const uint MinSampleTripsForProfitable = 96; // >= 6 backedges/entry avg across 16 entries
+    private const byte ProfitabilitySampleEntries = 16;
+
     private sealed class ScalarSlot
     {
         public CompiledModule? Module;
-        public CompiledFunction Function;
+        public ExecutionHandle? Handle;
+        public int LastMaxRec;
+        public bool LastHadDeadline;
         public bool Failed;
         public int Bailouts;
     }
 
     private sealed class FuncSlot
     {
-        public int Calls;
         public CompiledJsFunction? Compiled;
-        public bool Failed;
-        public int Bailouts;
+        public byte Recompiles;
+        public byte Bailouts;
     }
 
     private sealed class LoopSlot
     {
-        public int Hits;
         public CompiledOsrLoop? Compiled;
-        public bool Failed;
-        public int Recompiles;
-        public int Bailouts;
+        public uint SampleTrips;
+        public byte SampleEntries;
+        public bool Profitable;
+        public byte Recompiles;
+        public byte Bailouts;
     }
 
     private readonly JsRuntime _rt;
     private readonly uint _regCell;
-    private readonly CodeArena _codeArena;
+    private readonly ushort _jitThreshold;
+    private CodeArena? _codeArena;
     private readonly List<CompiledModule> _modules = new();
-    private readonly Dictionary<uint, ScalarSlot> _scalarCache = new();
-    private readonly Dictionary<uint, FuncSlot> _funcCache = new();
-    private readonly Dictionary<ulong, LoopSlot> _loopCache = new();
+    private readonly List<ExecutionHandle> _handles = new();
+
+    private ScalarSlot?[] _scalars = Array.Empty<ScalarSlot?>();
+    private ushort[] _funcHits = Array.Empty<ushort>();
+    private FuncSlot?[] _funcs = Array.Empty<FuncSlot?>();
+
+    private byte[] _loopStates = Array.Empty<byte>();
+    private ushort[] _loopHits = Array.Empty<ushort>();
+    private byte[] _loopShortMisses = Array.Empty<byte>();
+    private LoopSlot?[] _loops = Array.Empty<LoopSlot?>();
+
     private bool _disposed;
 
     public int JitCompiledFunctions { get; private set; }
@@ -65,11 +86,13 @@ internal sealed class MicroJitTier : IDisposable
     public long JitBailouts { get; private set; }
     internal IReadOnlyList<CompiledModule> Modules => _modules;
 
+    private CodeArena GetOrCreateCodeArena() => _codeArena ??= new CodeArena(slabSizeBytes: 64 * 1024);
+
     public MicroJitTier(JsRuntime rt, uint regCell)
     {
         _rt = rt;
         _regCell = regCell;
-        _codeArena = new CodeArena(slabSizeBytes: 64 * 1024);
+        _jitThreshold = (ushort)Math.Clamp(rt.Options.JitThreshold, 1, ushort.MaxValue);
     }
 
     // -- Tier 1A: Self-Recursive Integer Scalar Functions (e.g., fib) -----------------------------
@@ -106,16 +129,30 @@ internal sealed class MicroJitTier : IDisposable
             }
         }
 
-        if (!_scalarCache.TryGetValue(funcIndex, out ScalarSlot? slot))
+        if (funcIndex >= (uint)_scalars.Length)
+            EnsureScalarCapacity(funcIndex);
+
+        ScalarSlot? slot = _scalars[funcIndex];
+        if (slot is null)
         {
             slot = new ScalarSlot();
-            _scalarCache[funcIndex] = slot;
-            CompiledModule? mod = ScalarJitCompiler.TryCompile(_rt, funcIndex, _codeArena);
+            _scalars[funcIndex] = slot;
+            CompiledModule? mod = ScalarJitCompiler.TryCompile(_rt, funcIndex, GetOrCreateCodeArena());
             if (mod is not null)
             {
                 _modules.Add(mod);
                 slot.Module = mod;
-                slot.Function = mod.GetFunction("scalar");
+                bool hasDeadline = _rt.DeadlineTicks != 0;
+                int initRec = ComputeMaxRec(info.Regs);
+                ExecutionHandle handle = mod.CreateHandle("scalar", new ExecutionOptions
+                {
+                    Fuel = hasDeadline ? 250_000 : 50_000_000,
+                    MaxRecursionDepth = Math.Max(2, initRec)
+                });
+                _handles.Add(handle);
+                slot.Handle = handle;
+                slot.LastMaxRec = Math.Max(2, initRec);
+                slot.LastHadDeadline = hasDeadline;
                 JitCompiledFunctions++;
             }
             else
@@ -124,25 +161,29 @@ internal sealed class MicroJitTier : IDisposable
             }
         }
 
-        if (slot.Failed || slot.Module is null || slot.Bailouts >= 4)
+        if (slot.Failed || slot.Handle is null || slot.Bailouts >= 4)
             return JsValue.Empty;
 
-        int maxFrames = Math.Max(0, 16384 - _rt.Frames.Count);
-        int stackFrames = (int)Math.Min((ulong)int.MaxValue, (_rt.MaxStack - _rt.Top) / Math.Max(1u, info.Regs));
-        int maxRec = Math.Min(512, Math.Min(maxFrames, stackFrames));
+        int maxRec = ComputeMaxRec(info.Regs);
         if (maxRec < 2)
             return JsValue.Empty;
 
-        var execOpts = new ExecutionOptions
+        bool deadline = _rt.DeadlineTicks != 0;
+        if (maxRec != slot.LastMaxRec || deadline != slot.LastHadDeadline)
         {
-            Fuel = _rt.DeadlineTicks != 0 ? 250_000 : 50_000_000,
-            MaxRecursionDepth = maxRec
-        };
+            slot.Handle.SetOptions(new ExecutionOptions
+            {
+                Fuel = deadline ? 250_000 : 50_000_000,
+                MaxRecursionDepth = maxRec
+            });
+            slot.LastMaxRec = maxRec;
+            slot.LastHadDeadline = deadline;
+        }
 
         JitInvocations++;
         try
         {
-            long res = slot.Function.InvokeI64(a0, a1, a2, a3, execOpts);
+            long res = slot.Handle.InvokeI64(a0, a1, a2, a3);
             if (res != SCALAR_BAIL)
                 return JsValue.Int((int)res);
         }
@@ -160,39 +201,61 @@ internal sealed class MicroJitTier : IDisposable
         return JsValue.Empty;
     }
 
+    private int ComputeMaxRec(uint regs)
+    {
+        int maxFrames = Math.Max(0, 16384 - _rt.Frames.Count);
+        int stackFrames = (int)Math.Min((ulong)int.MaxValue, (_rt.MaxStack - _rt.Top) / Math.Max(1u, regs));
+        return Math.Min(512, Math.Min(maxFrames, stackFrames));
+    }
+
     // -- Tier 1A: General Hot Functions -----------------------------------------------------------
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public JsValue TryInvokeFunctionFast(JsValue f, uint funcIndex, byte jitState, uint callBase, uint argc)
+    {
+        if (jitState == StateProfiling && funcIndex < (uint)_funcHits.Length)
+        {
+            if (++_funcHits[funcIndex] < _jitThreshold)
+                return JsValue.Empty;
+        }
+        return TryInvokeFunctionSlow(f, funcIndex, callBase, argc);
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public JsValue TryInvokeFunction(JsValue f, uint funcIndex, uint callBase, uint argc)
+    private JsValue TryInvokeFunctionSlow(JsValue f, uint funcIndex, uint callBase, uint argc)
     {
         if (_disposed || _rt.Terminated)
             return JsValue.Empty;
 
-        if (!_funcCache.TryGetValue(funcIndex, out FuncSlot? slot))
-        {
-            slot = new FuncSlot();
-            _funcCache[funcIndex] = slot;
-        }
-
-        if (slot.Failed)
+        ref FuncInfo fnInfo = ref _rt.Funcs.Items[(int)funcIndex];
+        if (fnInfo.JitState == StateRejected)
             return JsValue.Empty;
 
-        slot.Calls++;
-        if (slot.Compiled is null)
+        if (funcIndex >= (uint)_funcHits.Length)
         {
-            if (slot.Calls < _rt.Options.JitThreshold)
+            EnsureFuncCapacity(funcIndex);
+            if (fnInfo.JitState == StateProfiling && ++_funcHits[funcIndex] < _jitThreshold)
                 return JsValue.Empty;
+        }
 
-            CompiledJsFunction? compiled = BytecodeJitCompiler.TryCompileFunction(_rt, funcIndex, argc, _codeArena);
+        FuncSlot? slot = _funcs[funcIndex];
+        if (slot is null || slot.Compiled is null)
+        {
+            bool forceBoxed = slot is not null && slot.Recompiles >= 1;
+            CompiledJsFunction? compiled = BytecodeJitCompiler.TryCompileFunction(_rt, funcIndex, callBase, argc, GetOrCreateCodeArena(), forceBoxed);
             if (compiled is not null)
             {
                 _modules.Add(compiled.Module);
+                _handles.Add(compiled.Handle);
+                slot ??= new FuncSlot();
                 slot.Compiled = compiled;
+                _funcs[funcIndex] = slot;
+                fnInfo.JitState = StateCompiled;
                 JitCompiledFunctions++;
             }
             else
             {
-                slot.Failed = true;
+                fnInfo.JitState = StateRejected;
                 return JsValue.Empty;
             }
         }
@@ -201,13 +264,12 @@ internal sealed class MicroJitTier : IDisposable
         if (argc < cf.ExpectedArgc ||
             (cf.UsesEpoch && _rt.Epoch != cf.CompiledEpoch) ||
             _rt.Realm != cf.CompiledRealm ||
-            (ulong)_rt.Heap.Count * 8UL > int.MaxValue)
+            (cf.UsesHeap && (ulong)_rt.Heap.Count * 8UL > int.MaxValue))
         {
             return JsValue.Empty;
         }
 
         JsValue[] stack = _rt.Stack.Items;
-        FuncInfo fnInfo = _rt.Funcs.Items[(int)funcIndex];
         JsValue thisVal = stack[(int)(callBase + 1)];
         if (cf.NeedsThis)
         {
@@ -231,17 +293,24 @@ internal sealed class MicroJitTier : IDisposable
         for (uint p = 0; p < cf.ParamCount; p++)
             SetArg(ref a0, ref a1, ref a2, ref a3, idx++, unchecked((long)stack[(int)(callBase + 2 + p)].Bits));
 
-        var execOpts = new ExecutionOptions
+        bool hasDeadline = _rt.DeadlineTicks != 0;
+        if (hasDeadline != cf.LastHadDeadline)
         {
-            Fuel = _rt.DeadlineTicks != 0 ? 100_000 : 10_000_000,
-            MaxRecursionDepth = 64
-        };
+            cf.Handle.SetOptions(new ExecutionOptions
+            {
+                Fuel = hasDeadline ? 100_000 : 10_000_000,
+                MaxRecursionDepth = 64,
+                SuppressGcTransition = !cf.HasBackedge
+            });
+            cf.LastHadDeadline = hasDeadline;
+        }
 
         JitInvocations++;
         try
         {
-            Span<byte> heapBytes = MemoryMarshal.AsBytes(_rt.Heap.AsSpan());
-            long res = cf.Function.InvokeWithBytes(heapBytes, a0, a1, a2, a3, execOpts);
+            long res = cf.UsesHeap
+                ? cf.Handle.InvokeWithBytes(MemoryMarshal.AsBytes(_rt.Heap.AsSpan()), a0, a1, a2, a3)
+                : cf.Handle.InvokeI64(a0, a1, a2, a3);
             if (res != EMPTY_BITS_I64)
                 return new JsValue(unchecked((ulong)res));
         }
@@ -251,71 +320,141 @@ internal sealed class MicroJitTier : IDisposable
             slot.Bailouts++;
             if (ex.Trap == TrapKind.FuelExhausted)
                 _rt.Poll();
-            if (slot.Bailouts >= 4)
-                slot.Failed = true;
+            if (slot.Bailouts >= 2)
+                RejectFunction(funcIndex, slot);
             return JsValue.Empty;
         }
 
         JitBailouts++;
         slot.Bailouts++;
-        if (slot.Bailouts >= 4)
-            slot.Failed = true;
+        if (cf.HasUnboxedRegs && slot.Recompiles < 1)
+        {
+            if (!cf.Handle.IsDisposed) cf.Handle.Dispose();
+            slot.Compiled = null;
+            slot.Recompiles++;
+            fnInfo.JitState = StateProfiling;
+            _funcHits[funcIndex] = (ushort)Math.Max(0, _jitThreshold - 1);
+        }
+        else if (slot.Bailouts >= 2)
+        {
+            RejectFunction(funcIndex, slot);
+        }
         return JsValue.Empty;
+    }
+
+    private void RejectFunction(uint funcIndex, FuncSlot slot)
+    {
+        if (slot.Compiled is not null && !slot.Compiled.Handle.IsDisposed)
+            slot.Compiled.Handle.Dispose();
+        slot.Compiled = null;
+        _funcs[funcIndex] = null;
+        _rt.Funcs.Items[(int)funcIndex].JitState = StateRejected;
     }
 
     // -- Tier 1B: On-Stack Replacement (OSR) Hot Loop Execution -----------------------------------
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryOsrLoopFast(in Frame frame, uint loopStart, uint loopEnd, uint remainingTrips, out uint nextPc)
+    {
+        byte[] states = _loopStates;
+        if (loopEnd < (uint)states.Length)
+        {
+            byte state = states[loopEnd];
+            if (state == StateRejected)
+            {
+                nextPc = loopStart;
+                return false;
+            }
+            if (state == StateProfiling)
+            {
+                if (++_loopHits[loopEnd] < _jitThreshold)
+                {
+                    nextPc = loopStart;
+                    return false;
+                }
+            }
+            else if (remainingTrips < MinCompiledEntryTrips)
+            {
+                nextPc = loopStart;
+                return false;
+            }
+        }
+        return TryOsrLoopSlow(frame, loopStart, loopEnd, remainingTrips, out nextPc);
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public bool TryOsrLoop(Frame frame, uint loopStart, uint loopEnd, out uint nextPc)
+    private bool TryOsrLoopSlow(Frame frame, uint loopStart, uint loopEnd, uint remainingTrips, out uint nextPc)
     {
         nextPc = loopStart;
         if (_disposed || _rt.Terminated)
             return false;
 
-        ulong key = ((ulong)frame.Func << 32) | loopStart;
-        if (!_loopCache.TryGetValue(key, out LoopSlot? slot))
+        if (loopEnd >= (uint)_loopStates.Length)
         {
-            slot = new LoopSlot();
-            _loopCache[key] = slot;
+            EnsureLoopCapacity(loopEnd);
+            if (++_loopHits[loopEnd] < _jitThreshold)
+                return false;
         }
 
-        if (slot.Failed)
+        byte state = _loopStates[loopEnd];
+        if (state == StateRejected)
             return false;
 
-        slot.Hits++;
-        if (slot.Compiled is null)
+        LoopSlot? slot = _loops[loopEnd];
+        if (state == StateProfiling)
         {
-            if (slot.Hits < _rt.Options.JitThreshold)
+            // Avoid compiling dynamic short-trip loops (e.g. `for (i = 0; i < n; i++)` with n = 4)
+            // whose OSR entry/exit cost outweighs executing a few iterations in the interpreter.
+            if (remainingTrips < MinCompileRemainingTrips)
+            {
+                byte misses = ++_loopShortMisses[loopEnd];
+                if (misses >= MaxShortTripMisses)
+                    _loopStates[loopEnd] = StateRejected;
+                else
+                    _loopHits[loopEnd] = 0;
                 return false;
+            }
 
-            bool forceBoxed = slot.Recompiles >= 2;
+            bool forceBoxed = slot is not null && slot.Recompiles >= 1;
             CompiledOsrLoop? compiled = BytecodeJitCompiler.TryCompileOsrLoop(
-                _rt, frame, loopStart, loopEnd, MaxRegSlots, _codeArena, forceBoxed);
+                _rt, frame, loopStart, loopEnd, MaxRegSlots, GetOrCreateCodeArena(), forceBoxed);
             if (compiled is not null)
             {
                 _modules.Add(compiled.Module);
+                _handles.Add(compiled.Handle);
+                slot ??= new LoopSlot();
                 slot.Compiled = compiled;
+                _loops[loopEnd] = slot;
+                _loopStates[loopEnd] = StateCompiled;
                 JitCompiledLoops++;
             }
             else
             {
-                slot.Failed = true;
+                RejectLoop(loopEnd, slot);
                 return false;
             }
+        }
+
+        if (slot is null || slot.Compiled is null)
+        {
+            RejectLoop(loopEnd, slot);
+            return false;
         }
 
         CompiledOsrLoop loop = slot.Compiled;
         if ((loop.UsesEpoch && _rt.Epoch != loop.CompiledEpoch) || _rt.Realm != loop.CompiledRealm)
         {
-            if (slot.Recompiles < 2)
+            if (slot.Recompiles < 1)
             {
+                if (!loop.Handle.IsDisposed) loop.Handle.Dispose();
                 slot.Compiled = null;
                 slot.Recompiles++;
-                slot.Hits = Math.Max(0, _rt.Options.JitThreshold - 1);
+                _loopStates[loopEnd] = StateProfiling;
+                _loopHits[loopEnd] = (ushort)Math.Max(0, _jitThreshold - 1);
             }
             else
             {
-                slot.Failed = true;
+                RejectLoop(loopEnd, slot);
             }
             return false;
         }
@@ -324,12 +463,17 @@ internal sealed class MicroJitTier : IDisposable
             return false;
 
         long regCellByteOff = ((long)_regCell + 1L) << 3;
-        long fuelSlice = _rt.DeadlineTicks != 0 ? 50_000L : 10_000_000L;
-        var execOpts = new ExecutionOptions
+        bool hasDeadline = _rt.DeadlineTicks != 0;
+        long fuelSlice = hasDeadline ? 50_000L : 10_000_000L;
+        if (hasDeadline != loop.LastHadDeadline)
         {
-            Fuel = (int)fuelSlice + 1024,
-            MaxRecursionDepth = 64
-        };
+            loop.Handle.SetOptions(new ExecutionOptions
+            {
+                Fuel = (int)fuelSlice + 1024,
+                MaxRecursionDepth = 64
+            });
+            loop.LastHadDeadline = hasDeadline;
+        }
 
         uint baseReg = frame.Base;
         int cellBase = (int)_regCell + 1;
@@ -347,7 +491,7 @@ internal sealed class MicroJitTier : IDisposable
             try
             {
                 Span<byte> heapBytes = MemoryMarshal.AsBytes(_rt.Heap.AsSpan());
-                ret = loop.Function.InvokeWithBytes(heapBytes, regCellByteOff, fuelSlice, 0, 0, execOpts);
+                ret = loop.Handle.InvokeWithBytes(heapBytes, regCellByteOff, fuelSlice, 0, 0);
             }
             catch (JitTrapException ex)
             {
@@ -355,16 +499,31 @@ internal sealed class MicroJitTier : IDisposable
                 slot.Bailouts++;
                 if (ex.Trap == TrapKind.FuelExhausted)
                     _rt.Poll();
-                if (slot.Bailouts >= 4)
-                    slot.Failed = true;
+                if (slot.Bailouts >= 2)
+                    RejectLoop(loopEnd, slot);
                 nextPc = loopStart;
                 return true;
             }
 
             if (ret >= 0)
             {
-                // Normal loop exit
+                // Normal loop exit: low 32 bits = nextPc, upper bits = backedge trip count
                 CopyBack(heap, stack, baseReg, cellBase, liveRegs);
+                if (!slot.Profitable)
+                {
+                    uint trips = (uint)((ulong)ret >> 32);
+                    slot.SampleTrips += trips;
+                    slot.SampleEntries++;
+                    if (slot.SampleTrips >= MinSampleTripsForProfitable)
+                    {
+                        slot.Profitable = true;
+                    }
+                    else if (slot.SampleEntries >= ProfitabilitySampleEntries)
+                    {
+                        // Average < 6 backedges per OSR entry -> transfer overhead outweighs native execution.
+                        RejectLoop(loopEnd, slot);
+                    }
+                }
                 nextPc = (uint)ret;
                 return true;
             }
@@ -375,6 +534,7 @@ internal sealed class MicroJitTier : IDisposable
             if (tag == OSR_FUEL_PAUSE)
             {
                 // Clean safepoint pause: copy back to Stack BEFORE Safepoint/GC!
+                slot.Profitable = true;
                 CopyBack(heap, stack, baseReg, cellBase, liveRegs);
                 _rt.Safepoint();
                 if (!_rt.Poll())
@@ -394,7 +554,7 @@ internal sealed class MicroJitTier : IDisposable
                 return true;
             }
 
-            if (tag == OSR_BAIL_SPILL)
+            if (tag == OSR_BAIL_SPILL || tag == OSR_BAIL_NOREOPT)
             {
                 CopyBack(heap, stack, baseReg, cellBase, liveRegs);
             }
@@ -403,20 +563,62 @@ internal sealed class MicroJitTier : IDisposable
             JitBailouts++;
             slot.Bailouts++;
 
-            if (slot.Recompiles < 2)
+            if (tag == OSR_BAIL_NOREOPT)
             {
+                // Structural bailout (non-array, frozen array, OOB, EMPTY hole): recompiling boxed cannot help.
+                RejectLoop(loopEnd, slot);
+            }
+            else if (slot.Recompiles < 1)
+            {
+                if (!loop.Handle.IsDisposed) loop.Handle.Dispose();
                 slot.Compiled = null;
                 slot.Recompiles++;
-                slot.Hits = Math.Max(0, _rt.Options.JitThreshold - 2);
+                _loopStates[loopEnd] = StateProfiling;
+                _loopHits[loopEnd] = (ushort)Math.Max(0, _jitThreshold - 2);
             }
-            else if (slot.Bailouts >= 4)
+            else if (slot.Bailouts >= 2)
             {
-                slot.Failed = true;
+                RejectLoop(loopEnd, slot);
             }
 
             nextPc = resumePc;
             return true;
         }
+    }
+
+    private void RejectLoop(uint loopEnd, LoopSlot? slot)
+    {
+        if (slot?.Compiled is not null && !slot.Compiled.Handle.IsDisposed)
+            slot.Compiled.Handle.Dispose();
+        if (slot is not null)
+            slot.Compiled = null;
+        _loops[loopEnd] = null;
+        _loopStates[loopEnd] = StateRejected;
+    }
+
+    private void EnsureScalarCapacity(uint funcIndex)
+    {
+        int newLen = Math.Max(32, _scalars.Length * 2);
+        while (newLen <= (int)funcIndex) newLen *= 2;
+        Array.Resize(ref _scalars, newLen);
+    }
+
+    private void EnsureFuncCapacity(uint funcIndex)
+    {
+        int newLen = Math.Max(64, _funcHits.Length * 2);
+        while (newLen <= (int)funcIndex) newLen *= 2;
+        Array.Resize(ref _funcHits, newLen);
+        Array.Resize(ref _funcs, newLen);
+    }
+
+    private void EnsureLoopCapacity(uint loopEnd)
+    {
+        int newLen = Math.Max(256, _loopStates.Length * 2);
+        while (newLen <= (int)loopEnd) newLen *= 2;
+        Array.Resize(ref _loopStates, newLen);
+        Array.Resize(ref _loopHits, newLen);
+        Array.Resize(ref _loopShortMisses, newLen);
+        Array.Resize(ref _loops, newLen);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -442,12 +644,24 @@ internal sealed class MicroJitTier : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        // Dispose all ExecutionHandles BEFORE disposing their parent CompiledModules
+        for (int i = 0; i < _handles.Count; i++)
+        {
+            if (!_handles[i].IsDisposed)
+                _handles[i].Dispose();
+        }
+        _handles.Clear();
         for (int i = 0; i < _modules.Count; i++)
             _modules[i].Dispose();
         _modules.Clear();
-        _scalarCache.Clear();
-        _funcCache.Clear();
-        _loopCache.Clear();
-        _codeArena.Dispose();
+        _scalars = Array.Empty<ScalarSlot?>();
+        _funcHits = Array.Empty<ushort>();
+        _funcs = Array.Empty<FuncSlot?>();
+        _loopStates = Array.Empty<byte>();
+        _loopHits = Array.Empty<ushort>();
+        _loopShortMisses = Array.Empty<byte>();
+        _loops = Array.Empty<LoopSlot?>();
+        _codeArena?.Dispose();
+        _codeArena = null;
     }
 }

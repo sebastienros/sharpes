@@ -586,7 +586,8 @@ public sealed partial class JsRuntime
                         {
                             if (left.AsInt < right.AsInt)
                             {
-                                if (JitTier is not null && JitTier.TryOsrLoop(frame, b, pc, out uint nextPc))
+                                uint rem = unchecked((uint)(right.AsInt - left.AsInt));
+                                if (JitTier is not null && JitTier.TryOsrLoopFast(in frame, b, pc, rem, out uint nextPc))
                                 {
                                     if (HasException) return JsValue.Empty;
                                     stack = Stack.Items; code = Code.Items; sites = Sites.Items; consts = Consts.Items;
@@ -606,7 +607,7 @@ public sealed partial class JsRuntime
                             stack = Stack.Items; code = Code.Items; sites = Sites.Items; consts = Consts.Items;
                             if (cmp == JsValue.True)
                             {
-                                if (JitTier is not null && JitTier.TryOsrLoop(frame, b, pc, out uint nextPc))
+                                if (JitTier is not null && JitTier.TryOsrLoopFast(in frame, b, pc, uint.MaxValue, out uint nextPc))
                                 {
                                     if (HasException) return JsValue.Empty;
                                     stack = Stack.Items; code = Code.Items; sites = Sites.Items; consts = Consts.Items;
@@ -711,7 +712,7 @@ public sealed partial class JsRuntime
                                     if (!Poll()) return JsValue.Empty;
                                     Refuel();
                                 }
-                                if (JitTier is not null && JitTier.TryOsrLoop(frame, b, pc, out uint nextPc))
+                                if (JitTier is not null && JitTier.TryOsrLoopFast(in frame, b, pc, uint.MaxValue, out uint nextPc))
                                 {
                                     if (HasException) return JsValue.Empty;
                                     stack = Stack.Items; code = Code.Items; sites = Sites.Items; consts = Consts.Items;
@@ -1189,9 +1190,9 @@ public sealed partial class JsRuntime
                                 if (HasException) return JsValue.Empty;
                                 if (!v.IsEmpty) { stack[(int)dst] = v; continue; }
                             }
-                            if (op != NEW && JitTier is not null && fn.Start != NIL && Units[(int)fn.Unit].Realm == Realm)
+                            if (op != NEW && JitTier is not null && fn.JitState != SharpES.Jit.MicroJitTier.StateRejected && fn.Start != NIL && Units[(int)fn.Unit].Realm == Realm)
                             {
-                                JsValue jv = JitTier.TryInvokeFunction(f, n, baseReg + b, c);
+                                JsValue jv = JitTier.TryInvokeFunctionFast(f, n, fn.JitState, baseReg + b, c);
                                 if (HasException) return JsValue.Empty;
                                 if (!jv.IsEmpty)
                                 {

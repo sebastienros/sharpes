@@ -12,6 +12,11 @@ namespace SharpES;
 /// <summary>Configuration options for a <see cref="JsRuntime"/> instance.</summary>
 public sealed class RuntimeOptions
 {
+    /// <summary>
+    /// Enables tiered JIT compilation for both SharpES hot functions/loops (MicroJit) and Regine
+    /// regular expressions (MicroJit and DynamicMethod IL tiers). Setting this to <see langword="false"/>
+    /// disables all JIT code generation across the runtime.
+    /// </summary>
     public bool EnableJit { get; set; } = true;
     /// <summary>
     /// Allows MicroJit to compile using its IR interpreter fallback when native machine-code execution
@@ -201,6 +206,7 @@ public struct FuncInfo
     public bool Generator;
     public bool AsyncFn;
     public byte Prefix;
+    internal byte JitState; // 0 = profiling, 1 = compiled, 2 = rejected
     public uint Leaf;
     public InlineExpr Expression;
     public uint FirstSite;

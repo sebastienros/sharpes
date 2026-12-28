@@ -86,56 +86,56 @@ dotnet run --project benchmarks/SharpES.Benchmarks/SharpES.Benchmarks.csproj -c 
 
 ## Measured Performance vs Jint 4.18.2 & V8 (`.NET 11.0.1`, Intel Xeon 2.30 GHz, Linux x64, `Regine 0.3.1`, `MicroJit 0.3.2`, `ClearScript.V8 7.5.1.1`)
 
-*(Rank colors per row, fastest → slowest: 🟢 1st · 🟡 2nd · 🟠 3rd · 🔴 4th · ⚫ 5th. Both `SharpES` and `V8` are measured with their default JIT enabled alongside `SharpES (no JIT)` (`EnableJit = false`) and `V8 (no JIT)` (`V8GlobalFlags.DisableJITCompilation`). ClearScript V8 allocates its JS heap natively outside the CLR GC, so managed allocation comparisons are shown between SharpES and Jint; fresh-realm benchmarks construct and dispose a fresh `V8ScriptEngine` per eval, matching Jint's `EngineComparisonBenchmark`.)*
+*(Rank colors per row, fastest → slowest: 🟢 1st · 🟡 2nd · 🟠 3rd · 🔴 4th · ⚫ 5th. Both `SharpES` and `V8` are measured with their default JIT enabled alongside `SharpES (no JIT)` (`EnableJit = false`, which disables both SharpES's MicroJit tier and Regine's MicroJit/IL JIT tiers) and `V8 (no JIT)` (`V8GlobalFlags.DisableJITCompilation`). ClearScript V8 allocates its JS heap natively outside the CLR GC, so managed allocation comparisons are shown between SharpES and Jint; fresh-realm benchmarks construct and dispose a fresh `V8ScriptEngine` per eval, matching Jint's `EngineComparisonBenchmark`.)*
 
 ### 1. SunSpider (26 scripts, `--quick-sunspider`, fresh realm, median of 5)
 
-- **Total time (26/26 OK)**: 🟢 **343.87 ms** (`V8`) · 🟡 **820.96 ms** (`V8 (no JIT)`) · 🟠 **1,931.96 ms** (`SharpES (no JIT)`) · 🔴 **1,987.28 ms** (`SharpES`) · ⚫ **3,745.67 ms** (`Jint 4.18.2`) — SharpES is **1.88x faster total / 2.20x geomean vs Jint** (0.17x total / 0.21x geomean vs V8).
-- **Total managed allocation**: **229.74 MB** (`SharpES`) vs **455.92 MB** (`Jint`) — **50% less allocation**.
-- Standouts (`SharpES` vs `Jint`): `controlflow-recursive` **35.80x** (**1.70x faster than V8**), `access-nsieve` **5.18x**, `access-fannkuch` **4.46x**, `access-binary-trees` **3.91x**, `bitops-bits-in-byte` **3.38x**, `bitops-3bit-bits-in-byte` **3.25x**, `math-cordic` **3.20x**, `crypto-sha1` **3.07x**, `crypto-md5` **2.77x**, `access-nbody` **2.71x** (40x less alloc), `string-fasta` **2.55x**, `3d-raytrace` **2.47x**, `3d-cube` **2.17x**, `math-spectral-norm` **2.17x**, `3d-morph` **2.04x**, `string-base64` **1.94x**, `string-tagcloud` **1.82x**, `crypto-aes` **1.73x**, `regexp-dna` **1.60x**, `string-unpack-code` **1.53x**, `string-validate-input` **1.52x**, `date-format-xparb` **1.14x**.
+- **Total time (26/26 OK)**: 🟢 **348.21 ms** (`V8`) · 🟡 **830.47 ms** (`V8 (no JIT)`) · 🟠 **1,968.59 ms** (`SharpES`) · 🔴 **2,054.85 ms** (`SharpES (no JIT)`) · ⚫ **3,737.46 ms** (`Jint 4.18.2`) — SharpES is **1.90x faster total / 2.25x geomean vs Jint** (0.18x total / 0.22x geomean vs V8), and **86 ms faster overall with JIT enabled**.
+- **Total managed allocation**: **218.71 MB** (`SharpES`) vs **455.93 MB** (`Jint`) — **52% less allocation**.
+- Standouts (`SharpES` vs `Jint`): `controlflow-recursive` **34.61x** (**1.70x faster than V8**), `access-nsieve` **3.88x**, `access-binary-trees` **3.79x**, `bitops-bits-in-byte` **3.59x** (**1.77x over no-JIT**), `math-spectral-norm` **3.57x** (**1.34x over no-JIT**), `access-fannkuch` **3.51x**, `math-cordic` **3.46x**, `crypto-sha1` **3.22x**, `crypto-md5` **3.19x**, `bitops-3bit-bits-in-byte` **3.11x**, `access-nbody` **2.85x** (92x less alloc), `string-fasta` **2.53x**, `3d-cube` **2.49x** (**1.09x over no-JIT**), `3d-raytrace` **2.35x**, `3d-morph` **2.16x**, `string-base64` **1.91x**, `string-tagcloud` **1.86x**, `crypto-aes` **1.83x**, `regexp-dna` **1.62x** (**1.68x over no-JIT**), `string-unpack-code` **1.52x**, `string-validate-input` **1.48x**.
 
 ### 2. Dromaeo (12 scripts: classic + `-modern`, BenchmarkDotNet `0.16.0-preview.2`, `[MemoryDiagnoser]`, `ShortRun`)
 
 | Script | Jint 4.18.2 | V8 | V8 (no JIT) | SharpES | SharpES (no JIT) | SharpES vs Jint | SharpES vs V8 | Jint Alloc | SharpES Alloc |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `dromaeo-3d-cube` | 🔴 13.405 ms | 🟡 9.477 ms | 🟠 12.992 ms | ⚫ 26.230 ms | 🟢 **8.563 ms** | 0.51x | 0.36x | **1,754.3 KB** | 6,835.0 KB |
-| `dromaeo-3d-cube-modern` | 🟠 12.993 ms | 🟡 9.438 ms | 🔴 13.216 ms | ⚫ 26.587 ms | 🟢 **8.367 ms** | 0.49x | 0.35x | **1,680.5 KB** | 6,858.8 KB |
-| `dromaeo-core-eval` | 🟢 **5.043 ms** | ⚫ 21.730 ms | 🔴 21.003 ms | 🟠 13.767 ms | 🟡 13.105 ms | 0.37x | **1.58x** | **370.0 KB** | 2,564.0 KB |
-| `dromaeo-core-eval-modern` | 🟢 **5.037 ms** | 🔴 20.285 ms | ⚫ 21.017 ms | 🟠 13.094 ms | 🟡 12.248 ms | 0.38x | **1.55x** | **368.5 KB** | 2,562.6 KB |
-| `dromaeo-object-array` | 🟡 31.195 ms | ⚫ 60.213 ms | 🔴 56.057 ms | 🟢 **27.115 ms** | 🟠 33.887 ms | **1.15x** | **2.22x** | 9,169.1 KB | **8,473.1 KB** |
-| `dromaeo-object-array-modern` | 🟠 40.473 ms | ⚫ 61.011 ms | 🔴 60.706 ms | 🟡 26.231 ms | 🟢 **25.794 ms** | **1.54x** | **2.33x** | 9,169.3 KB | **8,473.5 KB** |
-| `dromaeo-object-regexp` | 🟢 **126.808 ms** | 🔴 276.865 ms | ⚫ 572.913 ms | 🟡 131.679 ms | 🟠 136.205 ms | 0.96x | **2.10x** | **64,099.0 KB** | 92,068.1 KB |
-| `dromaeo-object-regexp-modern` | 🟠 143.467 ms | 🔴 280.530 ms | ⚫ 578.794 ms | 🟡 139.238 ms | 🟢 **135.003 ms** | **1.03x** | **2.01x** | **63,815.3 KB** | 92,871.9 KB |
-| `dromaeo-object-string` | ⚫ 66.808 ms | 🟢 **29.233 ms** | 🟡 33.108 ms | 🔴 58.387 ms | 🟠 51.680 ms | **1.14x** | 0.50x | 21,641.2 KB | **13,340.9 KB** |
-| `dromaeo-object-string-modern` | ⚫ 94.913 ms | 🟡 32.424 ms | 🟢 **31.626 ms** | 🔴 53.498 ms | 🟠 50.707 ms | **1.77x** | 0.61x | 21,513.4 KB | **13,080.8 KB** |
-| `dromaeo-string-base64` | ⚫ 44.085 ms | 🟢 **11.497 ms** | 🟡 17.330 ms | 🔴 22.182 ms | 🟠 21.601 ms | **1.99x** | 0.52x | **1,726.9 KB** | 2,750.3 KB |
-| `dromaeo-string-base64-modern` | ⚫ 46.866 ms | 🟢 **13.693 ms** | 🟡 17.589 ms | 🔴 22.245 ms | 🟠 21.440 ms | **2.11x** | 0.62x | **1,729.1 KB** | 2,749.3 KB |
-| **Total (12/12)** | 🟠 **631.09 ms** | 🔴 **826.40 ms** | ⚫ **1,436.35 ms** | 🟡 **560.25 ms** | 🟢 **518.60 ms** | **1.13x** *(0.95x geomean)* | **1.48x** *(0.97x geomean)* | — | — |
+| `dromaeo-3d-cube` | 🔴 13.566 ms | 🟠 11.882 ms | ⚫ 15.327 ms | 🟡 10.676 ms | 🟢 **9.570 ms** | **1.27x** | **1.11x** | **1,754.3 KB** | 2,014.2 KB |
+| `dromaeo-3d-cube-modern` | 🔴 13.430 ms | 🟠 10.674 ms | ⚫ 14.358 ms | 🟡 10.391 ms | 🟢 **9.347 ms** | **1.29x** | **1.03x** | **1,680.5 KB** | 2,038.0 KB |
+| `dromaeo-core-eval` | 🟢 **4.947 ms** | ⚫ 22.307 ms | 🔴 22.145 ms | 🟠 14.204 ms | 🟡 13.718 ms | 0.35x | **1.57x** | **370.0 KB** | 2,582.9 KB |
+| `dromaeo-core-eval-modern` | 🟢 **5.123 ms** | 🔴 21.896 ms | ⚫ 22.697 ms | 🟡 12.797 ms | 🟠 13.015 ms | 0.40x | **1.71x** | **368.5 KB** | 2,581.4 KB |
+| `dromaeo-object-array` | 🟠 30.841 ms | ⚫ 64.402 ms | 🔴 58.666 ms | 🟢 **29.227 ms** | 🟡 29.245 ms | **1.06x** | **2.20x** | 9,169.2 KB | **8,475.5 KB** |
+| `dromaeo-object-array-modern` | 🟠 48.297 ms | ⚫ 66.763 ms | 🔴 62.492 ms | 🟢 **27.938 ms** | 🟡 28.119 ms | **1.73x** | **2.39x** | 9,169.3 KB | **8,475.9 KB** |
+| `dromaeo-object-regexp` | 🟢 **134.43 ms** | 🔴 286.79 ms | ⚫ 567.15 ms | 🟠 143.08 ms | 🟡 140.91 ms | 0.94x | **2.00x** | **64,064.2 KB** | 92,258.3 KB |
+| `dromaeo-object-regexp-modern` | 🟠 143.14 ms | 🔴 287.95 ms | ⚫ 597.04 ms | 🟡 135.15 ms | 🟢 **134.25 ms** | **1.06x** | **2.13x** | **63,878.3 KB** | 92,586.8 KB |
+| `dromaeo-object-string` | ⚫ 66.83 ms | 🟢 **32.23 ms** | 🟡 34.99 ms | 🔴 61.43 ms | 🟠 54.68 ms | **1.09x** | 0.52x | 21,641.8 KB | **12,512.4 KB** |
+| `dromaeo-object-string-modern` | ⚫ 94.11 ms | 🟡 34.44 ms | 🟢 **33.70 ms** | 🟠 52.72 ms | 🔴 53.00 ms | **1.79x** | 0.65x | 21,502.6 KB | **12,511.7 KB** |
+| `dromaeo-string-base64` | ⚫ 42.21 ms | 🟢 **13.81 ms** | 🟡 20.20 ms | 🔴 27.95 ms | 🟠 23.40 ms | **1.51x** | 0.49x | **1,726.9 KB** | 2,768.6 KB |
+| `dromaeo-string-base64-modern` | ⚫ 45.56 ms | 🟢 **14.95 ms** | 🟡 19.96 ms | 🔴 22.12 ms | 🟠 22.10 ms | **2.06x** | 0.68x | **1,729.1 KB** | 2,767.6 KB |
+| **Total (12/12)** | 🟠 **642.48 ms** | 🔴 **868.09 ms** | ⚫ **1,468.73 ms** | 🟡 **547.68 ms** | 🟢 **531.35 ms** | **1.17x** *(1.08x geomean)* | **1.59x** *(1.19x geomean)* | — | — |
 
 ### 3. `blood-browser` Kernels — BenchmarkDotNet `0.16.0-preview.2` Warm Persistent Realm (`WarmKernelBenchmarks`, `ShortRun`)
 
 | Kernel | Jint 4.18.2 | V8 | V8 (no JIT) | SharpES | SharpES (no JIT) | SharpES vs Jint | SharpES vs V8 | Jint Alloc | SharpES Alloc |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `fib` | ⚫ 185.758 ms | 🟢 **2.980 ms** | 🔴 20.077 ms | 🟡 3.943 ms | 🟠 17.977 ms | **47.11x** | 0.76x | 23,568 B | **0 B** |
-| `loops` | ⚫ 70.632 ms | 🟡 2.667 ms | 🟠 15.957 ms | 🟢 **2.394 ms** | 🔴 33.950 ms | **29.50x** | **1.11x** | 80 B | **0 B** |
-| `mono` | ⚫ 54.541 ms | 🟢 **2.117 ms** | 🟠 10.047 ms | 🟡 3.195 ms | 🔴 14.655 ms | **17.07x** | 0.66x | 7,672,512 B | **0 B** |
-| `regex` *(Regine 0.3.1)* | ⚫ 14.681 ms | 🟢 **2.088 ms** | 🔴 8.777 ms | 🟠 7.386 ms | 🟡 7.219 ms | **1.99x** | 0.28x | **248 B** | 2,072 B |
-| `json` | 🟠 4.605 ms | 🟢 **2.091 ms** | 🟡 2.128 ms | ⚫ 6.699 ms | 🔴 6.563 ms | 0.69x | 0.31x | 1,533,554 B | **1,401,901 B** |
+| `fib` | ⚫ 166.665 ms | 🟢 **2.967 ms** | 🔴 20.273 ms | 🟡 3.867 ms | 🟠 17.659 ms | **43.10x** | 0.77x | 23,568 B | **0 B** |
+| `loops` | ⚫ 67.933 ms | 🟡 2.742 ms | 🟠 15.960 ms | 🟢 **2.446 ms** | 🔴 26.241 ms | **27.77x** | **1.12x** | 80 B | **0 B** |
+| `mono` | ⚫ 55.658 ms | 🟢 **2.044 ms** | 🟠 10.057 ms | 🟡 3.460 ms | 🔴 19.172 ms | **16.09x** | 0.59x | 7,672,512 B | **0 B** |
+| `regex` *(Regine 0.3.1)* | ⚫ 15.073 ms | 🟢 **2.052 ms** | 🔴 9.931 ms | 🟡 7.631 ms | 🟠 9.021 ms | **1.98x** | 0.27x | **248 B** | 2,072 B |
+| `json` | 🟠 4.667 ms | 🟢 **2.034 ms** | 🟡 2.111 ms | 🔴 6.639 ms | ⚫ 6.904 ms | 0.70x | 0.31x | 1,533,527 B | **1,401,901 B** |
 
-- **Cold 26-kernel fresh-realm eval (`--quick`)**: 🟢 **279.72 ms** (`V8`) · 🟡 **374.08 ms** (`SharpES`) · 🟠 **378.32 ms** (`V8 (no JIT)`) · 🔴 **411.67 ms** (`SharpES (no JIT)`) · ⚫ **1,218.03 ms** (`Jint 4.18.2`) — SharpES is **3.26x total / 3.21x geomean vs Jint** and **0.75x total / 0.98x geomean vs V8** (58.72 MB vs 107.71 MB managed alloc).
+- **Cold 26-kernel fresh-realm eval (`--quick`)**: 🟢 **290.31 ms** (`SharpES`) · 🟡 **290.72 ms** (`V8`) · 🟠 **421.92 ms** (`SharpES (no JIT)`) · 🔴 **441.13 ms** (`V8 (no JIT)`) · ⚫ **1,135.18 ms** (`Jint 4.18.2`) — SharpES is **3.91x total / 3.35x geomean vs Jint**, **1.00x total / 1.15x geomean vs V8**, and **1.45x faster than `SharpES (no JIT)`** (58.58 MB vs 107.71 MB managed alloc).
 
 ### 4. Hot Compute & Property Kernels (Cold Fresh Realm, `--quick`, Linux x64)
 
 | Kernel | Jint 4.18.2 (ms) | V8 (ms) | V8 (no JIT) (ms) | SharpES (ms) | SharpES (no JIT) (ms) | JIT Speedup | SharpES vs Jint | SharpES vs V8 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `double` | ⚫ 54.44 | 🟡 5.07 | 🟠 16.61 | 🟢 **1.52** | 🔴 19.86 | **13.07x** | **35.82x** | **3.34x** |
-| `loops` | ⚫ 64.58 | 🟡 5.49 | 🟠 19.79 | 🟢 **3.05** | 🔴 32.79 | **10.75x** | **21.17x** | **1.80x** |
-| `leaf` | ⚫ 55.17 | 🟡 4.25 | 🟠 8.78 | 🟢 **2.15** | 🔴 14.17 | **6.59x** | **25.66x** | **1.98x** |
-| `mono` | ⚫ 53.58 | 🟡 4.79 | 🟠 13.21 | 🟢 **3.73** | 🔴 15.74 | **4.22x** | **14.36x** | **1.28x** |
-| `fib` | ⚫ 194.38 | 🟡 7.24 | 🔴 22.79 | 🟢 **4.59** | 🟠 17.86 | **3.89x** | **42.35x** | **1.58x** |
-| `poly` | ⚫ 39.27 | 🟢 **5.65** | 🟠 14.16 | 🟡 6.00 | 🔴 21.41 | **3.57x** | **6.55x** | 0.94x |
-| `closure` | ⚫ 27.81 | 🟡 4.77 | 🟠 5.94 | 🟢 **1.94** | 🔴 6.39 | **3.29x** | **14.34x** | **2.46x** |
-| `prototype` | ⚫ 48.87 | 🟡 4.45 | 🔴 10.37 | 🟢 **2.88** | 🟠 8.65 | **3.00x** | **16.97x** | **1.55x** |
-| `dense` | ⚫ 76.20 | 🟢 **6.03** | 🟠 17.37 | 🟡 7.84 | 🔴 22.01 | **2.81x** | **9.72x** | 0.77x |
+| `double` | ⚫ 45.39 | 🟡 5.00 | 🟠 18.40 | 🟢 **1.68** | 🔴 20.60 | **12.26x** | **27.02x** | **2.98x** |
+| `loops` | ⚫ 64.11 | 🟡 6.98 | 🟠 20.00 | 🟢 **3.45** | 🔴 26.60 | **7.71x** | **18.58x** | **2.02x** |
+| `mono` | ⚫ 56.49 | 🟡 5.38 | 🟠 13.55 | 🟢 **4.25** | 🔴 18.86 | **4.44x** | **13.29x** | **1.27x** |
+| `leaf` | ⚫ 60.53 | 🟡 4.52 | 🟠 9.59 | 🟢 **2.32** | 🔴 10.10 | **4.35x** | **26.09x** | **1.95x** |
+| `fib` | ⚫ 169.45 | 🟡 7.53 | 🔴 24.45 | 🟢 **4.58** | 🟠 18.03 | **3.94x** | **37.00x** | **1.64x** |
+| `poly` | ⚫ 38.25 | 🟢 **6.21** | 🟠 14.53 | 🟡 6.35 | 🔴 23.28 | **3.67x** | **6.02x** | 0.98x |
+| `prototype` | ⚫ 51.73 | 🟡 4.58 | 🔴 10.44 | 🟢 **2.91** | 🟠 9.16 | **3.15x** | **17.78x** | **1.57x** |
+| `dense` | ⚫ 72.41 | 🟢 **5.74** | 🔴 32.09 | 🟡 7.90 | 🟠 24.58 | **3.11x** | **9.17x** | 0.73x |
+| `closure` | ⚫ 26.74 | 🟡 5.63 | 🔴 7.41 | 🟢 **2.04** | 🟠 6.06 | **2.97x** | **13.11x** | **2.76x** |
 
 *(With `MicroJit 0.3.2`, native execution works across Linux, Windows, and macOS — including Apple Silicon CoreCLR via `mach_vm_remap` dual-mapping and Hardened Runtime capability probing via `JitCompiler.IsNativeJitSupported`; see [`DEVIATIONS.md`](DEVIATIONS.md#2-optional-opt-out-tiered-jit-sebastienrosmicrojit).)*

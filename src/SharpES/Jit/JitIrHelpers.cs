@@ -66,11 +66,13 @@ internal static class JitIrHelpers
 
     // Return value encoding for OSR loops (top 3 bits):
     // >= 0: normal exit to targetPc
-    // 0x8000_0000_0000_0000 | pc : bailout WITH spill, resume at pc
+    // 0x8000_0000_0000_0000 | pc : bailout WITH spill (may recompile once), resume at pc
+    // 0xA000_0000_0000_0000 | pc : structural bailout WITH spill (do not recompile), resume at pc
     // 0xC000_0000_0000_0000 | pc : bailout WITHOUT spill (entry guard miss), resume at pc
     // 0xE000_0000_0000_0000 | pc : fuel slice pause WITH spill, resume at pc
     public const long OSR_TAG_MASK = unchecked((long)0xE000_0000_0000_0000UL);
     public const long OSR_BAIL_SPILL = unchecked((long)0x8000_0000_0000_0000UL);
+    public const long OSR_BAIL_NOREOPT = unchecked((long)0xA000_0000_0000_0000UL);
     public const long OSR_BAIL_NOSPILL = unchecked((long)0xC000_0000_0000_0000UL);
     public const long OSR_FUEL_PAUSE = unchecked((long)0xE000_0000_0000_0000UL);
 

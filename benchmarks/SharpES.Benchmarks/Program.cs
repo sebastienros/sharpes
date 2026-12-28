@@ -189,8 +189,11 @@ public static class Program
             RunStats jint = Measure(QuickWarmupRuns, QuickTimedRuns, () => EvalJint(code));
             RunStats v8 = Measure(QuickWarmupRuns, QuickTimedRuns, () => EvalV8(code));
             RunStats v8NoJit = v8NoJitMap[name];
-            RunStats sharp = Measure(QuickWarmupRuns, QuickTimedRuns, () => EvalSharpES(code, enableJit: true));
-            RunStats sharpNoJit = Measure(QuickWarmupRuns, QuickTimedRuns, () => EvalSharpES(code, enableJit: false));
+            var (sharp, sharpNoJit) = MeasurePair(
+                QuickWarmupRuns,
+                QuickTimedRuns,
+                () => EvalSharpES(code, enableJit: true),
+                () => EvalSharpES(code, enableJit: false));
 
             string match;
             if (jint.Error is not null || v8.Error is not null || v8NoJit.Error is not null || sharp.Error is not null || sharpNoJit.Error is not null)
@@ -312,8 +315,11 @@ public static class Program
             RunStats jint = Measure(QuickWarmupRuns, QuickTimedRuns, () => ExecSuiteJint(code, name, withDromaeoPreamble));
             RunStats v8 = Measure(QuickWarmupRuns, QuickTimedRuns, () => ExecSuiteV8(code, withDromaeoPreamble));
             RunStats v8NoJit = v8NoJitMap[name];
-            RunStats sharp = Measure(QuickWarmupRuns, QuickTimedRuns, () => ExecSuiteSharpES(code, name, enableJit: true, withDromaeoPreamble));
-            RunStats sharpNoJit = Measure(QuickWarmupRuns, QuickTimedRuns, () => ExecSuiteSharpES(code, name, enableJit: false, withDromaeoPreamble));
+            var (sharp, sharpNoJit) = MeasurePair(
+                QuickWarmupRuns,
+                QuickTimedRuns,
+                () => ExecSuiteSharpES(code, name, enableJit: true, withDromaeoPreamble),
+                () => ExecSuiteSharpES(code, name, enableJit: false, withDromaeoPreamble));
 
             string status;
             string jintRatioStr = "-";
@@ -510,6 +516,10 @@ public static class Program
     {
         try
         {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+
             string? expectedResult = null;
             for (int i = 0; i < warmupRuns; i++)
             {
@@ -538,6 +548,82 @@ public static class Program
             string firstLine = ex.Message.Split('\n', '\r')[0].Trim();
             return new RunStats(0, 0, null, $"{ex.GetType().Name}: {firstLine}", ex.ToString());
         }
+    }
+
+    private static (RunStats First, RunStats Second) MeasurePair(
+        int warmupRuns,
+        int timedRuns,
+        Func<(double ElapsedMs, long AllocBytes, string Result)> runFirst,
+        Func<(double ElapsedMs, long AllocBytes, string Result)> runSecond)
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        // Warm up both variants interleaved so .NET Tiered PGO promotes shared runtime methods
+        // before either variant is timed, avoiding ordering bias on the first variant.
+        string? res1 = null, res2 = null;
+        string? err1 = null, err1Detail = null, err2 = null, err2Detail = null;
+        for (int i = 0; i < warmupRuns; i++)
+        {
+            if (err1 is null)
+            {
+                try { var (_, _, r) = runFirst(); res1 ??= r; }
+                catch (Exception ex) { err1 = $"{ex.GetType().Name}: {ex.Message.Split('\n', '\r')[0].Trim()}"; err1Detail = ex.ToString(); }
+            }
+            if (err2 is null)
+            {
+                try { var (_, _, r) = runSecond(); res2 ??= r; }
+                catch (Exception ex) { err2 = $"{ex.GetType().Name}: {ex.Message.Split('\n', '\r')[0].Trim()}"; err2Detail = ex.ToString(); }
+            }
+        }
+
+        // Let background Tier-1 JIT finish promoting hot methods triggered during warmup.
+        Thread.Sleep(50);
+
+        double[] t1 = new double[timedRuns], t2 = new double[timedRuns];
+        long[] a1 = new long[timedRuns], a2 = new long[timedRuns];
+        for (int i = 0; i < timedRuns; i++)
+        {
+            bool firstFirst = (i & 1) == 0;
+            if (firstFirst)
+            {
+                if (err1 is null)
+                {
+                    try { var (ms, b, r) = runFirst(); t1[i] = ms; a1[i] = b; res1 ??= r; }
+                    catch (Exception ex) { err1 = $"{ex.GetType().Name}: {ex.Message.Split('\n', '\r')[0].Trim()}"; err1Detail = ex.ToString(); }
+                }
+                if (err2 is null)
+                {
+                    try { var (ms, b, r) = runSecond(); t2[i] = ms; a2[i] = b; res2 ??= r; }
+                    catch (Exception ex) { err2 = $"{ex.GetType().Name}: {ex.Message.Split('\n', '\r')[0].Trim()}"; err2Detail = ex.ToString(); }
+                }
+            }
+            else
+            {
+                if (err2 is null)
+                {
+                    try { var (ms, b, r) = runSecond(); t2[i] = ms; a2[i] = b; res2 ??= r; }
+                    catch (Exception ex) { err2 = $"{ex.GetType().Name}: {ex.Message.Split('\n', '\r')[0].Trim()}"; err2Detail = ex.ToString(); }
+                }
+                if (err1 is null)
+                {
+                    try { var (ms, b, r) = runFirst(); t1[i] = ms; a1[i] = b; res1 ??= r; }
+                    catch (Exception ex) { err1 = $"{ex.GetType().Name}: {ex.Message.Split('\n', '\r')[0].Trim()}"; err1Detail = ex.ToString(); }
+                }
+            }
+        }
+
+        int mid = timedRuns / 2;
+        RunStats s1;
+        if (err1 is not null) s1 = new RunStats(0, 0, null, err1, err1Detail);
+        else { Array.Sort(t1); Array.Sort(a1); s1 = new RunStats(t1[mid], a1[mid], res1, null, null); }
+
+        RunStats s2;
+        if (err2 is not null) s2 = new RunStats(0, 0, null, err2, err2Detail);
+        else { Array.Sort(t2); Array.Sort(a2); s2 = new RunStats(t2[mid], a2[mid], res2, null, null); }
+
+        return (s1, s2);
     }
 
     private static string SanitizeCell(string s)

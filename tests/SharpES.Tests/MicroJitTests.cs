@@ -34,6 +34,40 @@ public class MicroJitTests
         Assert.Null(rt.JitTier);
     }
 
+    [Fact]
+    public void DisableJit_AlsoDisablesRegineJit()
+    {
+        const string code = """
+            let re = /^[a-z]+-[0-9]+$/i;
+            let hits = 0;
+            for (let i = 0; i < 200; i++) {
+                if (re.test(i % 3 ? 'Item-123' : 'Item-60b')) hits++;
+            }
+            let redos = /(a+)+b/.test('a'.repeat(60));
+            hits + ':' + redos;
+            """;
+
+        using var noJitRt = new JsRuntime(new RuntimeOptions { EnableJit = false });
+        Assert.Equal("133:false", ToText(noJitRt, noJitRt.Evaluate(code)));
+        var noJitCache = Assert.IsType<SharpES.Builtins.RegExpBuiltins.RegExpCache>(noJitRt.RegExpCacheState);
+        Assert.NotEmpty(noJitCache.Programs);
+        foreach (var entry in noJitCache.Programs)
+        {
+            Assert.True(entry.Engine.DisableIlCompilation);
+            Assert.True(entry.Engine.DisableMicroJitCompilation);
+            Assert.False(entry.Engine.IsTier1Compiled);
+            Assert.False(entry.Engine.IsMicroJitCompiled);
+        }
+
+        using var jitRt = new JsRuntime(new RuntimeOptions { EnableJit = true });
+        Assert.Equal("133:false", ToText(jitRt, jitRt.Evaluate(code)));
+        var jitCache = Assert.IsType<SharpES.Builtins.RegExpBuiltins.RegExpCache>(jitRt.RegExpCacheState);
+        var hotEntry = Assert.Single(jitCache.Programs, e => e.Pattern == "^[a-z]+-[0-9]+$");
+        Assert.False(hotEntry.Engine.DisableIlCompilation);
+        Assert.False(hotEntry.Engine.DisableMicroJitCompilation);
+        Assert.True(hotEntry.Engine.IsTier1Compiled || hotEntry.Engine.IsMicroJitCompiled);
+    }
+
     [Theory]
     [InlineData("fib", "121393", true, false)]
     [InlineData("loops", "63716848", false, true)]
@@ -403,5 +437,95 @@ public class MicroJitTests
                 Assert.True(mod.MachineCodeBytes > 0);
             }
         }
+    }
+
+    [Fact]
+    public void Osr_ShortTripLoops_DoNotThrash()
+    {
+        const string code = """
+            (function() {
+                let total = 0;
+                for (let outer = 0; outer < 300; outer++) {
+                    // Static short-trip LOOP_LT (4 iterations)
+                    for (let i = 0; i < 4; i++) {
+                        total += i;
+                    }
+                    // Dynamic short-trip while loop (3 iterations)
+                    let j = 0;
+                    while (j < 3) {
+                        total += j;
+                        j++;
+                    }
+                }
+                return total;
+            })();
+            """;
+
+        using var interpRt = new JsRuntime(new RuntimeOptions { EnableJit = false });
+        string expected = ToText(interpRt, interpRt.Evaluate(code));
+
+        using var jitRt = new JsRuntime(new RuntimeOptions { EnableJit = true, AllowJitInterpreterFallback = true, JitThreshold = 20 });
+        string actual = ToText(jitRt, jitRt.Evaluate(code));
+
+        Assert.Equal(expected, actual);
+        // Short-trip while loop should be rejected after sampling instead of accumulating hundreds of OSR invocations.
+        Assert.True(jitRt.JitTier!.JitInvocations <= 32,
+            $"Expected short-trip loops to avoid runaway OSR invocations, got {jitRt.JitTier!.JitInvocations}");
+    }
+
+    [Fact]
+    public void Osr_ArrayFillLoop_RejectedWithoutBailoutThrash()
+    {
+        const string code = """
+            (function() {
+                let a = [];
+                for (let i = 0; i < 500; i++) {
+                    a[i] = i * 2 + 1;
+                }
+                let s = 0;
+                for (let i = 0; i < a.length; i++) {
+                    s += a[i];
+                }
+                return s;
+            })();
+            """;
+
+        using var interpRt = new JsRuntime(new RuntimeOptions { EnableJit = false });
+        string expected = ToText(interpRt, interpRt.Evaluate(code));
+
+        using var jitRt = new JsRuntime(new RuntimeOptions { EnableJit = true, AllowJitInterpreterFallback = true, JitThreshold = 20 });
+        string actual = ToText(jitRt, jitRt.Evaluate(code));
+
+        Assert.Equal(expected, actual);
+        Assert.Equal(0, jitRt.JitTier!.JitBailouts);
+    }
+
+    [Fact]
+    public void Tier1A_NumericLeafFunction_SpecializesAndHandlesTypeChange()
+    {
+        const string code = """
+            function A(i, j) {
+                return 1 / ((i + j) * (i + j + 1) / 2 + i + 1);
+            }
+            let sum = 0;
+            for (let i = 0; i < 100; i++) {
+                sum += A(i, i + 1);
+            }
+            // Now pass non-int doubles to trigger unboxed parameter guard bailout & boxed recompile!
+            for (let i = 0; i < 50; i++) {
+                sum += A(i + 0.5, i + 1.5);
+            }
+            sum.toFixed(6);
+            """;
+
+        using var interpRt = new JsRuntime(new RuntimeOptions { EnableJit = false });
+        string expected = ToText(interpRt, interpRt.Evaluate(code));
+
+        using var jitRt = new JsRuntime(new RuntimeOptions { EnableJit = true, AllowJitInterpreterFallback = true, JitThreshold = 20 });
+        string actual = ToText(jitRt, jitRt.Evaluate(code));
+
+        Assert.Equal(expected, actual);
+        Assert.True(jitRt.JitTier!.JitCompiledFunctions >= 1);
+        Assert.True(jitRt.JitTier!.JitInvocations > 100);
     }
 }

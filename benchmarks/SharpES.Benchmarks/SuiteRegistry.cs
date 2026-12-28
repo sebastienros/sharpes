@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Reflection;
 using Jint;
+using Microsoft.ClearScript.V8;
 
 namespace SharpES.Benchmarks;
 
@@ -11,6 +12,11 @@ public static class SuiteRegistry
         var test = function (name, fn) { fn(); };
         var endTest = function () { };
         var prep = function (fn) { fn(); };
+        """;
+
+    private const string V8HarnessGlobals = """
+        var log = function () { };
+        var assert = function () { };
         """;
 
     public static readonly string[] SunSpiderNames =
@@ -94,6 +100,15 @@ public static class SuiteRegistry
         if (withDromaeoPreamble)
             engine.Execute(DromaeoPreamble);
 
+        return engine;
+    }
+
+    public static V8ScriptEngine CreateV8Engine(bool withDromaeoPreamble = false)
+    {
+        // A fresh V8ScriptEngine is a fresh V8 isolate + context; callers must dispose it
+        // because the isolate lives on the native heap.
+        var engine = new V8ScriptEngine();
+        engine.Execute(withDromaeoPreamble ? V8HarnessGlobals + "\n" + DromaeoPreamble : V8HarnessGlobals);
         return engine;
     }
 

@@ -15,8 +15,9 @@ public sealed class RuntimeOptions
     public bool EnableJit { get; set; } = true;
     /// <summary>
     /// Allows MicroJit to compile using its IR interpreter fallback when native machine-code execution
-    /// is unavailable on the host (e.g. macOS ARM64 CoreCLR). Defaults to false so production runs
-    /// stay on the faster SharpES register VM when native MicroJit execution is unavailable.
+    /// is unavailable on the host (e.g. unsupported architectures or Hardened Runtime <c>CS_ENFORCEMENT</c>).
+    /// Defaults to false so production runs stay on the faster SharpES register VM when native MicroJit
+    /// execution is unavailable.
     /// </summary>
     public bool AllowJitInterpreterFallback { get; set; } = false;
     public int JitThreshold { get; set; } = 50;
@@ -422,7 +423,7 @@ public sealed partial class JsRuntime : IDisposable
         Consts.Push(nothing);
         Absent = nothing.Ix + 3;
 
-        if (Options.EnableJit && (JitIrHelpers.PreferredBackend != MicroJit.Runtime.JitBackendKind.Interpreter || Options.AllowJitInterpreterFallback))
+        if (Options.EnableJit && (MicroJit.Runtime.JitCompiler.IsNativeJitSupported || Options.AllowJitInterpreterFallback))
         {
             uint regCell = Alloc((uint)(MicroJitTier.MaxRegSlots + 1));
             Heap.Items[(int)regCell] = (uint)MicroJitTier.MaxRegSlots | ((ulong)KIND_RAW << 32);

@@ -27,6 +27,13 @@ public class DromaeoBenchmarks
     }
 
     [Benchmark]
+    public void V8()
+    {
+        using var engine = SuiteRegistry.CreateV8Engine(withDromaeoPreamble: true);
+        engine.Execute(_code);
+    }
+
+    [Benchmark]
     public void SharpES_Interpreter()
     {
         using var rt = SuiteRegistry.CreateSharpEsRuntime(enableJit: false, withDromaeoPreamble: true);

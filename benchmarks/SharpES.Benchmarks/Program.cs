@@ -3,6 +3,7 @@ using System.Globalization;
 using BenchmarkDotNet.Running;
 using Jint;
 using Jint.Runtime;
+using Microsoft.ClearScript.V8;
 using JintJsValue = Jint.Native.JsValue;
 
 namespace SharpES.Benchmarks;
@@ -68,17 +69,19 @@ public static class Program
             return 1;
         }
 
-        Console.WriteLine($"# SharpES vs Jint (4.18.2) — Quick Benchmark ({kernels.Length} kernels, fresh realm, {WarmupRuns} warmup + {TimedRuns} timed median)");
+        Console.WriteLine($"# SharpES vs Jint (4.18.2) vs V8 (ClearScript) — Quick Benchmark ({kernels.Length} kernels, fresh realm, {WarmupRuns} warmup + {TimedRuns} timed median)");
         Console.WriteLine();
-        Console.WriteLine("Speedup ratios are `Jint / SharpES` (>1.00x = SharpES faster, <1.00x = SharpES slower).");
+        Console.WriteLine("Speedup ratios are `Baseline / SharpES` (>1.00x = SharpES faster, <1.00x = SharpES slower).");
         Console.WriteLine();
-        Console.WriteLine("| Kernel | Jint (ms) | SharpES Interp (ms) | SharpES JIT (ms) | Interp vs Jint | JIT vs Jint | Jint Alloc | Interp Alloc | JIT Alloc | Match |");
-        Console.WriteLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |");
+        Console.WriteLine("| Kernel | Jint (ms) | V8 (ms) | SharpES Interp (ms) | SharpES JIT (ms) | Interp vs Jint | JIT vs Jint | JIT vs V8 | Jint Alloc | Interp Alloc | JIT Alloc | Match |");
+        Console.WriteLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |");
 
         double sumLogInterpRatio = 0;
         double sumLogJitRatio = 0;
+        double sumLogJitVsV8Ratio = 0;
         int ratioCount = 0;
         double totalJintMs = 0;
+        double totalV8Ms = 0;
         double totalInterpMs = 0;
         double totalJitMs = 0;
         long totalJintAlloc = 0;
@@ -92,18 +95,21 @@ public static class Program
             string code = KernelRegistry.Get(name);
 
             RunStats jint = Measure(WarmupRuns, TimedRuns, () => EvalJint(code));
+            RunStats v8 = Measure(WarmupRuns, TimedRuns, () => EvalV8(code));
             RunStats interp = Measure(WarmupRuns, TimedRuns, () => EvalSharpES(code, enableJit: false));
             RunStats jit = Measure(WarmupRuns, TimedRuns, () => EvalSharpES(code, enableJit: true));
 
             string match;
-            if (jint.Error is not null || interp.Error is not null || jit.Error is not null)
+            if (jint.Error is not null || v8.Error is not null || interp.Error is not null || jit.Error is not null)
             {
                 match = "ERR";
                 if (jint.Error is not null) issues.Add($"- `{name}` Jint error: {jint.Error}");
+                if (v8.Error is not null) issues.Add($"- `{name}` V8 error: {v8.Error}");
                 if (interp.Error is not null) issues.Add($"- `{name}` SharpES Interp error: {interp.Error}");
                 if (jit.Error is not null) issues.Add($"- `{name}` SharpES JIT error: {jit.Error}");
             }
-            else if (string.Equals(jint.Result, interp.Result, StringComparison.Ordinal) &&
+            else if (string.Equals(jint.Result, v8.Result, StringComparison.Ordinal) &&
+                     string.Equals(jint.Result, interp.Result, StringComparison.Ordinal) &&
                      string.Equals(jint.Result, jit.Result, StringComparison.Ordinal))
             {
                 match = "OK";
@@ -111,24 +117,29 @@ public static class Program
             else
             {
                 match = "MISMATCH";
-                issues.Add($"- `{name}` result mismatch: Jint=`{jint.Result}`, Interp=`{interp.Result}`, JIT=`{jit.Result}`");
+                issues.Add($"- `{name}` result mismatch: Jint=`{jint.Result}`, V8=`{v8.Result}`, Interp=`{interp.Result}`, JIT=`{jit.Result}`");
             }
 
             string interpRatioStr = "-";
             string jitRatioStr = "-";
-            if (jint.Error is null && interp.Error is null && jit.Error is null &&
-                interp.MedianMs > 0 && jit.MedianMs > 0 && jint.MedianMs > 0)
+            string jitVsV8RatioStr = "-";
+            if (jint.Error is null && v8.Error is null && interp.Error is null && jit.Error is null &&
+                interp.MedianMs > 0 && jit.MedianMs > 0 && jint.MedianMs > 0 && v8.MedianMs > 0)
             {
                 double interpRatio = jint.MedianMs / interp.MedianMs;
                 double jitRatio = jint.MedianMs / jit.MedianMs;
+                double jitVsV8Ratio = v8.MedianMs / jit.MedianMs;
                 interpRatioStr = $"{interpRatio.ToString("0.00", CultureInfo.InvariantCulture)}x";
                 jitRatioStr = $"{jitRatio.ToString("0.00", CultureInfo.InvariantCulture)}x";
+                jitVsV8RatioStr = $"{jitVsV8Ratio.ToString("0.00", CultureInfo.InvariantCulture)}x";
 
                 sumLogInterpRatio += Math.Log(interpRatio);
                 sumLogJitRatio += Math.Log(jitRatio);
+                sumLogJitVsV8Ratio += Math.Log(jitVsV8Ratio);
                 ratioCount++;
 
                 totalJintMs += jint.MedianMs;
+                totalV8Ms += v8.MedianMs;
                 totalInterpMs += interp.MedianMs;
                 totalJitMs += jit.MedianMs;
                 totalJintAlloc += jint.MedianAllocBytes;
@@ -137,20 +148,22 @@ public static class Program
             }
 
             Console.WriteLine(
-                $"| `{name}` | {FormatMs(jint)} | {FormatMs(interp)} | {FormatMs(jit)} | {interpRatioStr} | {jitRatioStr} | {FormatBytes(jint)} | {FormatBytes(interp)} | {FormatBytes(jit)} | {match} |");
+                $"| `{name}` | {FormatMs(jint)} | {FormatMs(v8)} | {FormatMs(interp)} | {FormatMs(jit)} | {interpRatioStr} | {jitRatioStr} | {jitVsV8RatioStr} | {FormatBytes(jint)} | {FormatBytes(interp)} | {FormatBytes(jit)} | {match} |");
         }
 
         if (ratioCount > 0)
         {
             double geoInterp = Math.Exp(sumLogInterpRatio / ratioCount);
             double geoJit = Math.Exp(sumLogJitRatio / ratioCount);
+            double geoJitVsV8 = Math.Exp(sumLogJitVsV8Ratio / ratioCount);
             double totalInterpRatio = totalJintMs / totalInterpMs;
             double totalJitRatio = totalJintMs / totalJitMs;
+            double totalJitVsV8Ratio = totalV8Ms / totalJitMs;
 
             Console.WriteLine(
-                $"| **Geomean ({ratioCount})** | - | - | - | **{geoInterp.ToString("0.00", CultureInfo.InvariantCulture)}x** | **{geoJit.ToString("0.00", CultureInfo.InvariantCulture)}x** | - | - | - | - |");
+                $"| **Geomean ({ratioCount})** | - | - | - | - | **{geoInterp.ToString("0.00", CultureInfo.InvariantCulture)}x** | **{geoJit.ToString("0.00", CultureInfo.InvariantCulture)}x** | **{geoJitVsV8.ToString("0.00", CultureInfo.InvariantCulture)}x** | - | - | - | - |");
             Console.WriteLine(
-                $"| **Total ({ratioCount})** | **{totalJintMs.ToString("0.00", CultureInfo.InvariantCulture)}** | **{totalInterpMs.ToString("0.00", CultureInfo.InvariantCulture)}** | **{totalJitMs.ToString("0.00", CultureInfo.InvariantCulture)}** | **{totalInterpRatio.ToString("0.00", CultureInfo.InvariantCulture)}x** | **{totalJitRatio.ToString("0.00", CultureInfo.InvariantCulture)}x** | **{FormatBytesValue(totalJintAlloc)}** | **{FormatBytesValue(totalInterpAlloc)}** | **{FormatBytesValue(totalJitAlloc)}** | - |");
+                $"| **Total ({ratioCount})** | **{totalJintMs.ToString("0.00", CultureInfo.InvariantCulture)}** | **{totalV8Ms.ToString("0.00", CultureInfo.InvariantCulture)}** | **{totalInterpMs.ToString("0.00", CultureInfo.InvariantCulture)}** | **{totalJitMs.ToString("0.00", CultureInfo.InvariantCulture)}** | **{totalInterpRatio.ToString("0.00", CultureInfo.InvariantCulture)}x** | **{totalJitRatio.ToString("0.00", CultureInfo.InvariantCulture)}x** | **{totalJitVsV8Ratio.ToString("0.00", CultureInfo.InvariantCulture)}x** | **{FormatBytesValue(totalJintAlloc)}** | **{FormatBytesValue(totalInterpAlloc)}** | **{FormatBytesValue(totalJitAlloc)}** | - |");
         }
 
         if (issues.Count > 0)
@@ -163,7 +176,7 @@ public static class Program
         }
 
         Console.WriteLine();
-        Console.WriteLine($"All {kernels.Length} kernels produced identical results across Jint, SharpES Interpreter, and SharpES MicroJit.");
+        Console.WriteLine($"All {kernels.Length} kernels produced identical results across Jint, V8, SharpES Interpreter, and SharpES MicroJit.");
         return 0;
     }
 
@@ -189,17 +202,19 @@ public static class Program
             return 1;
         }
 
-        Console.WriteLine($"# SharpES vs Jint (4.18.2) — {suiteName} Quick Benchmark ({scripts.Length} scripts, fresh realm, {WarmupRuns} warmup + {TimedRuns} timed median)");
+        Console.WriteLine($"# SharpES vs Jint (4.18.2) vs V8 (ClearScript) — {suiteName} Quick Benchmark ({scripts.Length} scripts, fresh realm, {WarmupRuns} warmup + {TimedRuns} timed median)");
         Console.WriteLine();
-        Console.WriteLine("Speedup ratios are `Jint / SharpES` (>1.00x = SharpES faster, <1.00x = SharpES slower).");
+        Console.WriteLine("Speedup ratios are `Baseline / SharpES` (>1.00x = SharpES faster, <1.00x = SharpES slower).");
         Console.WriteLine();
-        Console.WriteLine("| Script | SharpES (ms) | Jint (ms) | Speedup | SharpES Alloc | Jint Alloc | Status |");
-        Console.WriteLine("| --- | ---: | ---: | ---: | ---: | ---: | --- |");
+        Console.WriteLine("| Script | SharpES (ms) | Jint (ms) | V8 (ms) | vs Jint | vs V8 | SharpES Alloc | Jint Alloc | Status |");
+        Console.WriteLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |");
 
-        double sumLogRatio = 0;
+        double sumLogJintRatio = 0;
+        double sumLogV8Ratio = 0;
         int okCount = 0;
         double totalSharpMs = 0;
         double totalJintMs = 0;
+        double totalV8Ms = 0;
         long totalSharpAlloc = 0;
         long totalJintAlloc = 0;
 
@@ -210,61 +225,69 @@ public static class Program
             string code = loader(name);
 
             RunStats jint = Measure(WarmupRuns, TimedRuns, () => ExecSuiteJint(code, name, withDromaeoPreamble));
+            RunStats v8 = Measure(WarmupRuns, TimedRuns, () => ExecSuiteV8(code, withDromaeoPreamble));
             RunStats sharp = Measure(WarmupRuns, TimedRuns, () => ExecSuiteSharpES(code, name, enableJit: false, withDromaeoPreamble));
 
             string status;
-            string ratioStr = "-";
-            if (sharp.Error is not null || jint.Error is not null)
+            string jintRatioStr = "-";
+            string v8RatioStr = "-";
+            if (sharp.Error is not null || jint.Error is not null || v8.Error is not null)
             {
-                if (sharp.Error is not null && jint.Error is not null)
-                {
-                    status = $"ERR (both)";
-                }
-                else if (sharp.Error is not null)
-                {
-                    status = $"SharpES ERR: {SanitizeCell(sharp.Error)}";
-                }
-                else
-                {
-                    status = $"Jint ERR: {SanitizeCell(jint.Error!)}";
-                }
-
+                var failedEngines = new List<string>(3);
                 if (sharp.Error is not null)
+                {
+                    failedEngines.Add($"SharpES: {SanitizeCell(sharp.Error)}");
                     errors.Add((name, "SharpES_Interpreter", sharp.Error, sharp.ErrorDetail ?? sharp.Error));
+                }
                 if (jint.Error is not null)
+                {
+                    failedEngines.Add($"Jint: {SanitizeCell(jint.Error)}");
                     errors.Add((name, "Jint", jint.Error, jint.ErrorDetail ?? jint.Error));
+                }
+                if (v8.Error is not null)
+                {
+                    failedEngines.Add($"V8: {SanitizeCell(v8.Error)}");
+                    errors.Add((name, "V8", v8.Error, v8.ErrorDetail ?? v8.Error));
+                }
+                status = "ERR (" + string.Join("; ", failedEngines) + ")";
             }
             else
             {
                 status = "OK";
-                if (sharp.MedianMs > 0 && jint.MedianMs > 0)
+                if (sharp.MedianMs > 0 && jint.MedianMs > 0 && v8.MedianMs > 0)
                 {
-                    double ratio = jint.MedianMs / sharp.MedianMs;
-                    ratioStr = $"{ratio.ToString("0.00", CultureInfo.InvariantCulture)}x";
-                    sumLogRatio += Math.Log(ratio);
+                    double jintRatio = jint.MedianMs / sharp.MedianMs;
+                    double v8Ratio = v8.MedianMs / sharp.MedianMs;
+                    jintRatioStr = $"{jintRatio.ToString("0.00", CultureInfo.InvariantCulture)}x";
+                    v8RatioStr = $"{v8Ratio.ToString("0.00", CultureInfo.InvariantCulture)}x";
+                    sumLogJintRatio += Math.Log(jintRatio);
+                    sumLogV8Ratio += Math.Log(v8Ratio);
                     okCount++;
 
                     totalSharpMs += sharp.MedianMs;
                     totalJintMs += jint.MedianMs;
+                    totalV8Ms += v8.MedianMs;
                     totalSharpAlloc += sharp.MedianAllocBytes;
                     totalJintAlloc += jint.MedianAllocBytes;
                 }
             }
 
             Console.WriteLine(
-                $"| `{name}` | {FormatMs(sharp)} | {FormatMs(jint)} | {ratioStr} | {FormatBytes(sharp)} | {FormatBytes(jint)} | {status} |");
+                $"| `{name}` | {FormatMs(sharp)} | {FormatMs(jint)} | {FormatMs(v8)} | {jintRatioStr} | {v8RatioStr} | {FormatBytes(sharp)} | {FormatBytes(jint)} | {status} |");
             Console.Out.Flush();
         }
 
         if (okCount > 0)
         {
-            double geomean = Math.Exp(sumLogRatio / okCount);
-            double totalRatio = totalJintMs / totalSharpMs;
+            double geomeanJint = Math.Exp(sumLogJintRatio / okCount);
+            double geomeanV8 = Math.Exp(sumLogV8Ratio / okCount);
+            double totalJintRatio = totalJintMs / totalSharpMs;
+            double totalV8Ratio = totalV8Ms / totalSharpMs;
 
             Console.WriteLine(
-                $"| **Geomean ({okCount}/{scripts.Length})** | - | - | **{geomean.ToString("0.00", CultureInfo.InvariantCulture)}x** | - | - | - |");
+                $"| **Geomean ({okCount}/{scripts.Length})** | - | - | - | **{geomeanJint.ToString("0.00", CultureInfo.InvariantCulture)}x** | **{geomeanV8.ToString("0.00", CultureInfo.InvariantCulture)}x** | - | - | - |");
             Console.WriteLine(
-                $"| **Total ({okCount}/{scripts.Length})** | **{totalSharpMs.ToString("0.00", CultureInfo.InvariantCulture)}** | **{totalJintMs.ToString("0.00", CultureInfo.InvariantCulture)}** | **{totalRatio.ToString("0.00", CultureInfo.InvariantCulture)}x** | **{FormatBytesValue(totalSharpAlloc)}** | **{FormatBytesValue(totalJintAlloc)}** | - |");
+                $"| **Total ({okCount}/{scripts.Length})** | **{totalSharpMs.ToString("0.00", CultureInfo.InvariantCulture)}** | **{totalJintMs.ToString("0.00", CultureInfo.InvariantCulture)}** | **{totalV8Ms.ToString("0.00", CultureInfo.InvariantCulture)}** | **{totalJintRatio.ToString("0.00", CultureInfo.InvariantCulture)}x** | **{totalV8Ratio.ToString("0.00", CultureInfo.InvariantCulture)}x** | **{FormatBytesValue(totalSharpAlloc)}** | **{FormatBytesValue(totalJintAlloc)}** | - |");
         }
 
         if (errors.Count > 0)
@@ -282,7 +305,7 @@ public static class Program
         }
 
         Console.WriteLine();
-        Console.WriteLine($"All {scripts.Length} {suiteName} scripts completed cleanly on both SharpES Interpreter and Jint.");
+        Console.WriteLine($"All {scripts.Length} {suiteName} scripts completed cleanly on SharpES Interpreter, Jint, and V8.");
         return 0;
     }
 
@@ -296,6 +319,21 @@ public static class Program
         long allocAfter = GC.GetAllocatedBytesForCurrentThread();
 
         string result = TypeConverter.ToString(val);
+        double elapsedMs = (end - start) * 1000.0 / Stopwatch.Frequency;
+        return (elapsedMs, allocAfter - allocBefore, result);
+    }
+
+    private static (double ElapsedMs, long AllocBytes, string Result) EvalV8(string code)
+    {
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        long start = Stopwatch.GetTimestamp();
+        using var engine = new V8ScriptEngine();
+        object? val = engine.Evaluate(code);
+        long end = Stopwatch.GetTimestamp();
+        long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+
+        engine.Script.__sharpes_res = val;
+        string result = (string)engine.Evaluate("String(__sharpes_res)");
         double elapsedMs = (end - start) * 1000.0 / Stopwatch.Frequency;
         return (elapsedMs, allocAfter - allocBefore, result);
     }
@@ -330,6 +368,21 @@ public static class Program
         long start = Stopwatch.GetTimestamp();
         var engine = SuiteRegistry.CreateJintEngine(withDromaeoPreamble);
         engine.Execute(code, name);
+        long end = Stopwatch.GetTimestamp();
+        long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+
+        double elapsedMs = (end - start) * 1000.0 / Stopwatch.Frequency;
+        return (elapsedMs, allocAfter - allocBefore, string.Empty);
+    }
+
+    private static (double ElapsedMs, long AllocBytes, string Result) ExecSuiteV8(
+        string code,
+        bool withDromaeoPreamble)
+    {
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        long start = Stopwatch.GetTimestamp();
+        using var engine = SuiteRegistry.CreateV8Engine(withDromaeoPreamble);
+        engine.Execute(code);
         long end = Stopwatch.GetTimestamp();
         long allocAfter = GC.GetAllocatedBytesForCurrentThread();
 

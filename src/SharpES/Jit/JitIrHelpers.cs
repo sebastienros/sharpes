@@ -1,5 +1,3 @@
-using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using MicroJit.Ir;
 using MicroJit.Runtime;
 using static SharpES.Constants;
@@ -48,19 +46,11 @@ internal static class JitIrHelpers
 
     /// <summary>
     /// Selects the MicroJit compilation backend.
-    /// Uses <see cref="JitBackendKind.Auto"/> (native x64/ARM64 machine code) on all supported hosts
-    /// including Linux x64/ARM64, Windows x64/ARM64, macOS x64, and macOS ARM64 NativeAOT.
-    /// On macOS ARM64 under CoreCLR (<see cref="RuntimeFeature.IsDynamicCodeCompiled"/> = true),
-    /// MicroJit 0.2.0's <c>DualMappedSlab.WriteCode</c> calls <c>pthread_jit_write_protect_np(0)</c>
-    /// from CoreCLR <c>MAP_JIT</c> managed code, causing hardware SIGBUS on Apple Silicon; fall back
-    /// safely to <see cref="JitBackendKind.Interpreter"/> until MicroJit fixes MAP_JIT writing on CoreCLR.
+    /// Uses <see cref="JitBackendKind.Auto"/> on all hosts; MicroJit 0.3.2+ supports native x64/ARM64
+    /// execution across Linux, Windows, and macOS (including Apple Silicon CoreCLR via <c>mach_vm_remap</c>
+    /// dual-mapping) and reports capability via <see cref="JitCompiler.IsNativeJitSupported"/>.
     /// </summary>
-    public static JitBackendKind PreferredBackend { get; } =
-        OperatingSystem.IsMacOS() &&
-        RuntimeInformation.ProcessArchitecture == Architecture.Arm64 &&
-        RuntimeFeature.IsDynamicCodeCompiled
-            ? JitBackendKind.Interpreter
-            : JitBackendKind.Auto;
+    public static JitBackendKind PreferredBackend => JitBackendKind.Auto;
 
     public const long TAG_INT_I32 = (long)JsValue.TAG_INT;
     public const long TAG_OBJECT_I32 = (long)JsValue.TAG_OBJECT;

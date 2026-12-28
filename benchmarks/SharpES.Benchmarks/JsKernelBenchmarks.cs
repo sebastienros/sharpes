@@ -1,5 +1,7 @@
 using BenchmarkDotNet.Attributes;
 using Jint;
+using Microsoft.ClearScript;
+using Microsoft.ClearScript.V8;
 using JintJsNumber = Jint.Native.JsNumber;
 using JintJsValue = Jint.Native.JsValue;
 
@@ -18,6 +20,14 @@ public abstract class KernelBenchmarkBase
         var engine = new Engine();
         JintJsValue val = engine.Evaluate(Code);
         return (int)val.Type;
+    }
+
+    [Benchmark]
+    public int V8()
+    {
+        using var engine = new V8ScriptEngine();
+        object? val = engine.Evaluate(Code);
+        return ToIntToken(val);
     }
 
     [Benchmark]
@@ -51,6 +61,16 @@ public abstract class KernelBenchmarkBase
     }
 
     internal static void TryDispose(object? obj) => (obj as IDisposable)?.Dispose();
+
+    internal static int ToIntToken(object? val) => val switch
+    {
+        int i => i,
+        double d => (int)d,
+        bool b => b ? 1 : 0,
+        string s => s.Length,
+        null => 0,
+        _ => 1
+    };
 }
 
 public class ComputeBenchmarks : KernelBenchmarkBase
@@ -163,6 +183,10 @@ public class WarmKernelBenchmarks
     private JintJsValue _jintFn = null!;
     private JintJsValue[] _jintArgs = [];
 
+    private V8ScriptEngine _v8Engine = null!;
+    private ScriptObject _v8Fn = null!;
+    private object[] _v8Args = [];
+
     private JsRuntime _interpRt = null!;
     private JsValue _interpFn;
 
@@ -184,6 +208,11 @@ public class WarmKernelBenchmarks
         _jintFn = _jintEngine.GetValue(spec.FuncName);
         _jintArgs = spec.IntArg.HasValue ? [JintJsNumber.Create(spec.IntArg.Value)] : [];
 
+        _v8Engine = new V8ScriptEngine();
+        _v8Engine.Execute(spec.Source);
+        _v8Fn = (ScriptObject)_v8Engine.Evaluate(spec.FuncName);
+        _v8Args = spec.IntArg.HasValue ? [spec.IntArg.Value] : [];
+
         _sharpArgs = spec.IntArg.HasValue ? [JsValue.Int(spec.IntArg.Value)] : [];
 
         _interpRt = new JsRuntime(new RuntimeOptions { EnableJit = false });
@@ -196,6 +225,7 @@ public class WarmKernelBenchmarks
 
         // Prime once in setup so compilation/ICs/JIT have initialized cleanly before measurement
         _jintEngine.Call(_jintFn, _jintArgs);
+        _v8Fn.InvokeAsFunction(_v8Args);
         _interpRt.InvokeFunction(_interpFn, JsValue.Undefined, _sharpArgs);
         _jitRt.InvokeFunction(_jitFn, JsValue.Undefined, _sharpArgs);
     }
@@ -203,6 +233,8 @@ public class WarmKernelBenchmarks
     [GlobalCleanup]
     public void Cleanup()
     {
+        _v8Fn?.Dispose();
+        _v8Engine?.Dispose();
         KernelBenchmarkBase.TryDispose(_interpRt);
         KernelBenchmarkBase.TryDispose(_jitRt);
     }
@@ -212,6 +244,13 @@ public class WarmKernelBenchmarks
     {
         JintJsValue val = _jintEngine.Call(_jintFn, _jintArgs);
         return (int)val.Type;
+    }
+
+    [Benchmark]
+    public int V8()
+    {
+        object? val = _v8Fn.InvokeAsFunction(_v8Args);
+        return KernelBenchmarkBase.ToIntToken(val);
     }
 
     [Benchmark]

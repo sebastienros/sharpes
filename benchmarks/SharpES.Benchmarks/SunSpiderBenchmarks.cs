@@ -28,6 +28,13 @@ public class SunSpiderBenchmarks
     }
 
     [Benchmark]
+    public void V8()
+    {
+        using var engine = SuiteRegistry.CreateV8Engine(withDromaeoPreamble: false);
+        engine.Execute(_code);
+    }
+
+    [Benchmark]
     public void SharpES_Interpreter()
     {
         using var rt = SuiteRegistry.CreateSharpEsRuntime(enableJit: false, withDromaeoPreamble: false);

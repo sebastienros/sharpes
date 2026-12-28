@@ -24,7 +24,6 @@ jobs:
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
         with:
           global-json-file: global.json
-          check-latest: false
 
       # samples/AotSmoke: exercises the interpreter, Regine RegExp, and MicroJit tiered JIT; trim and AOT warnings
       # are errors (set in the project), and the app exits non-zero on a failed check.

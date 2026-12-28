@@ -341,12 +341,19 @@ public class MicroJitTests
     [Fact]
     public void Timeout_InfiniteLoopInOsr_TrapsWithRangeError()
     {
+        // Warm up the OSR compiler outside the tight timeout budget so cold CLR JIT
+        // compilation on busy CI runners cannot expire the timeout before OSR kicks in.
+        using (var warmup = new JsRuntime(new RuntimeOptions { EnableJit = true, AllowJitInterpreterFallback = true, JitThreshold = 10 }))
+        {
+            warmup.Evaluate("let x = 0; for (let i = 0; i < 100; i++) { x = (x + 1) & 1023; }");
+        }
+
         using var rt = new JsRuntime(new RuntimeOptions
         {
             EnableJit = true,
             AllowJitInterpreterFallback = true,
             JitThreshold = 10,
-            TimeoutMs = 50
+            TimeoutMs = 250
         });
 
         var ex = Assert.Throws<JsException>(() => rt.Evaluate("let x = 0; while (true) { x = (x + 1) & 1023; }"));

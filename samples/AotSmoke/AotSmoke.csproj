@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The trimming and Native AOT smoke app. Publish it with -p:SmokeMode=Trim or -p:SmokeMode=Aot
+       (.github/workflows/aot.yml); trim and AOT warnings are errors, and it exits 0 when every check passes. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <PublishTrimmed Condition="'$(SmokeMode)' == 'Trim'">true</PublishTrimmed>
+    <PublishAot Condition="'$(SmokeMode)' == 'Aot'">true</PublishAot>
+    <IlcTreatWarningsAsErrors Condition="'$(SmokeMode)' == 'Aot'">true</IlcTreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(RepoRoot)src\SharpES\SharpES.csproj" />
+  </ItemGroup>
+</Project>

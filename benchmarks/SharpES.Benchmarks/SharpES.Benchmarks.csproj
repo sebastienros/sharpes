@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="BenchmarkDotNet" />
+    <PackageReference Include="Jint" />
+    <ProjectReference Include="..\..\src\SharpES\SharpES.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="Kernels\*.js" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="Kernels\*.js" />
+    <Content Include="SunSpider\*.js" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="SunSpider\*.js" />
+    <Content Include="Dromaeo\*.js" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="Dromaeo\*.js" />
+  </ItemGroup>
+</Project>

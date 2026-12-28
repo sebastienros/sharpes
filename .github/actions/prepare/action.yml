@@ -1,0 +1,39 @@
+name: Prepare
+description: Puts NuGet on the runner's local disk, installs the .NET SDK and restores the solution.
+
+# Expects RESTORE_SOURCES and BUILD_PROPS in the job's environment (.github/workflows/build.yml).
+runs:
+  using: composite
+  steps:
+  # The runners' local temporary disk, outside the workspace: /mnt on Linux, D: on Windows (formatted with ReFS from the
+  # November 30, 2026 images, actions/runner-images#15315), RUNNER_TEMP on macOS.
+  - name: Put NuGet on the local disk
+    shell: bash
+    run: |
+      set -euo pipefail
+      if [ "$RUNNER_OS" = Windows ]; then
+        root=D:/nuget
+        mkdir -p "$root"
+      elif [ "$RUNNER_OS" = Linux ]; then
+        root=/mnt/nuget
+        sudo install -d -o "$(id -u)" -g "$(id -g)" "$root"
+      else
+        root="$RUNNER_TEMP/nuget"
+        mkdir -p "$root"
+      fi
+      {
+        echo "NUGET_PACKAGES=$root/packages"
+        echo "NUGET_HTTP_CACHE_PATH=$root/http-cache"
+        echo "NUGET_SCRATCH=$root/scratch"
+        echo "NUGET_PLUGINS_CACHE_PATH=$root/plugins"
+      } >> "$GITHUB_ENV"
+
+  - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+    with:
+      global-json-file: global.json
+      check-latest: false
+
+  # The repository has no NuGet.config; the NuGet source is passed explicitly on the command line.
+  - name: Restore
+    shell: bash
+    run: dotnet restore SharpES.slnx $RESTORE_SOURCES -p:Configuration=Release $BUILD_PROPS

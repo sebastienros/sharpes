@@ -1,0 +1,18 @@
+bin/
+obj/
+artifacts/
+TestResults/
+*.trx
+.vs/
+.idea/
+*.user
+*.suo
+.DS_Store
+# Local NuGet proxy configuration (CI uses public api.nuget.org)
+NuGet.Config
+NuGet.config
+# BenchmarkDotNet build and artifact folders
+.bdn/
+BenchmarkDotNet.Artifacts/
+__pycache__/
+*.pyc

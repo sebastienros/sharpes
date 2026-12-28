@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The consumer sample (samples/QuickStart/Program.cs). By default it references the project. With
+       -p:SharpESPackageVersion=<version> it references the packed SharpES package from artifacts/packages instead,
+       as an external consumer would. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <RestoreAdditionalProjectSources Condition="'$(SharpESPackageVersion)' != ''">$(RepoRoot)artifacts/packages</RestoreAdditionalProjectSources>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(SharpESPackageVersion)' == ''">
+    <ProjectReference Include="$(RepoRoot)src\SharpES\SharpES.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(SharpESPackageVersion)' != ''">
+    <PackageReference Include="SharpES" VersionOverride="$(SharpESPackageVersion)" />
+  </ItemGroup>
+</Project>

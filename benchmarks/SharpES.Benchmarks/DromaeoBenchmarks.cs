@@ -16,11 +16,18 @@ public class DromaeoBenchmarks
     [ParamsSource(nameof(FileNames))]
     public string FileName { get; set; } = "dromaeo-3d-cube";
 
-    [GlobalSetup]
+    [GlobalSetup(Targets = [nameof(Jint), nameof(V8), nameof(SharpES), nameof(SharpES_NoJit)])]
     public void Setup() => _code = SuiteRegistry.GetDromaeo(FileName);
 
+    [GlobalSetup(Target = nameof(V8_NoJit))]
+    public void SetupV8NoJit()
+    {
+        SuiteRegistry.EnableV8NoJit();
+        _code = SuiteRegistry.GetDromaeo(FileName);
+    }
+
     [Benchmark(Baseline = true)]
-    public void Jint_Baseline()
+    public void Jint()
     {
         var engine = SuiteRegistry.CreateJintEngine(withDromaeoPreamble: true);
         engine.Execute(_code, FileName);
@@ -33,17 +40,24 @@ public class DromaeoBenchmarks
         engine.Execute(_code);
     }
 
-    [Benchmark]
-    public void SharpES_Interpreter()
+    [Benchmark(Description = "V8 (no JIT)")]
+    public void V8_NoJit()
     {
-        using var rt = SuiteRegistry.CreateSharpEsRuntime(enableJit: false, withDromaeoPreamble: true);
-        rt.Evaluate(_code, FileName);
+        using var engine = SuiteRegistry.CreateV8Engine(withDromaeoPreamble: true);
+        engine.Execute(_code);
     }
 
     [Benchmark]
-    public void SharpES_MicroJit()
+    public void SharpES()
     {
-        using var rt = SuiteRegistry.CreateSharpEsRuntime(enableJit: true, withDromaeoPreamble: true);
+        using var rt = SuiteRegistry.CreateSharpEsRuntime(withDromaeoPreamble: true, enableJit: true);
+        rt.Evaluate(_code, FileName);
+    }
+
+    [Benchmark(Description = "SharpES (no JIT)")]
+    public void SharpES_NoJit()
+    {
+        using var rt = SuiteRegistry.CreateSharpEsRuntime(withDromaeoPreamble: true, enableJit: false);
         rt.Evaluate(_code, FileName);
     }
 }

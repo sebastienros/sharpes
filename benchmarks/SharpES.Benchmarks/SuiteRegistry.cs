@@ -103,6 +103,11 @@ public static class SuiteRegistry
         return engine;
     }
 
+    public static void EnableV8NoJit()
+    {
+        V8Settings.GlobalFlags |= V8GlobalFlags.DisableJITCompilation;
+    }
+
     public static V8ScriptEngine CreateV8Engine(bool withDromaeoPreamble = false)
     {
         // A fresh V8ScriptEngine is a fresh V8 isolate + context; callers must dispose it
@@ -112,7 +117,7 @@ public static class SuiteRegistry
         return engine;
     }
 
-    public static JsRuntime CreateSharpEsRuntime(bool enableJit, bool withDromaeoPreamble = false)
+    public static JsRuntime CreateSharpEsRuntime(bool withDromaeoPreamble = false, bool enableJit = true)
     {
         var rt = new JsRuntime(new RuntimeOptions { EnableJit = enableJit });
         InstallHarnessGlobals(rt);

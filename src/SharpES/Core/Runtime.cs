@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using MicroJit.Runtime;
 using SharpES.Ast;
 using SharpES.Jit;
 using static SharpES.Constants;
@@ -26,6 +27,20 @@ public sealed class RuntimeOptions
     /// </summary>
     public bool AllowJitInterpreterFallback { get; set; } = false;
     public int JitThreshold { get; set; } = 50;
+    /// <summary>
+    /// Optional explicit MicroJit optimization profile (<c>O0</c>–<c>Oz</c> or custom <see cref="OptimizationOptions"/>).
+    /// When <see langword="null"/> (default), SharpES uses its built-in adaptive optimization and tiering policy.
+    /// Setting this without setting <see cref="JitTiering"/> disables MicroJit internal tiering so the specified
+    /// optimization level is applied directly.
+    /// </summary>
+    public OptimizationOptions? JitOptimization { get; set; }
+    /// <summary>
+    /// Optional explicit MicroJit adaptive tiered compilation settings (<see cref="TieringOptions"/>).
+    /// When <see langword="null"/> (default), SharpES compiles self-recursive scalar functions and long single-entry
+    /// OSR loops directly at <see cref="OptimizationLevel.O2"/>, while starting shorter/nested OSR loops and Tier 1A
+    /// hot functions at <see cref="ExecutionTier.O1"/> and promoting them asynchronously to <see cref="OptimizationLevel.O2"/>.
+    /// </summary>
+    public TieringOptions? JitTiering { get; set; }
     public ulong HeapLimit { get; set; } = 268_435_456UL; // 256 MiB
     public long TimeoutMs { get; set; } = 0;
     public uint MaxDepth { get; set; } = 200;

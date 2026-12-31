@@ -157,7 +157,7 @@ internal static class BytecodeJitCompiler
         uint loopStart,
         uint loopEnd,
         int maxRegSlots,
-        CodeArena codeArena,
+        CompilationOptions compilationOptions,
         bool forceBoxed = false)
     {
         if (loopStart >= loopEnd || loopEnd > (uint)rt.Code.Count)
@@ -336,12 +336,7 @@ internal static class BytecodeJitCompiler
             fn.Return(fn.LoadLocal(ctx.LocRetPc));
 
             var irModule = mb.Build(verify: true);
-            var compiled = JitCompiler.Compile(irModule, new CompilationOptions
-            {
-                Backend = PreferredBackend,
-                RetainIr = false,
-                CodeArena = codeArena
-            });
+            var compiled = JitCompiler.Compile(irModule, compilationOptions);
 
             bool hasDeadline = rt.DeadlineTicks != 0;
             int fuelLimit = (hasDeadline ? 50_000 : 10_000_000) + 1024;
@@ -377,7 +372,7 @@ internal static class BytecodeJitCompiler
         uint funcIndex,
         uint callBase,
         uint argc,
-        CodeArena codeArena,
+        CompilationOptions compilationOptions,
         bool forceBoxed = false)
     {
         FuncInfo fnInfo = rt.Funcs.Items[(int)funcIndex];
@@ -575,12 +570,7 @@ internal static class BytecodeJitCompiler
             fn.Return(fn.ConstI64(EMPTY_BITS_I64));
 
             var irModule = mb.Build(verify: true);
-            var compiled = JitCompiler.Compile(irModule, new CompilationOptions
-            {
-                Backend = PreferredBackend,
-                RetainIr = false,
-                CodeArena = codeArena
-            });
+            var compiled = JitCompiler.Compile(irModule, compilationOptions);
 
             bool hasDeadline = rt.DeadlineTicks != 0;
             ExecutionHandle handle = compiled.CreateHandle("js_fn", new ExecutionOptions

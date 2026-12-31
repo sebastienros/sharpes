@@ -16,7 +16,7 @@ internal static class ScalarJitCompiler
     private const uint SCALAR_STOP = 127u;
     private const long SCALAR_FUNCTION = 0x1_0000_0000L;
 
-    public static CompiledModule? TryCompile(JsRuntime rt, uint funcIndex, CodeArena codeArena)
+    public static CompiledModule? TryCompile(JsRuntime rt, uint funcIndex, CompilationOptions compilationOptions)
     {
         FuncInfo info = rt.Funcs.Items[(int)funcIndex];
         if (info.Scalar == 0 || info.Prefix == 0 || info.Prefix > 4 || info.Regs > 32)
@@ -312,12 +312,7 @@ internal static class ScalarJitCompiler
                 fn.Return(bailConst);
 
             var irModule = mb.Build(verify: true);
-            return JitCompiler.Compile(irModule, new CompilationOptions
-            {
-                Backend = PreferredBackend,
-                RetainIr = false,
-                CodeArena = codeArena
-            });
+            return JitCompiler.Compile(irModule, compilationOptions);
         }
         catch
         {

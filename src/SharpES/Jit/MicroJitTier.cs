@@ -86,7 +86,73 @@ internal sealed class MicroJitTier : IDisposable
     public long JitBailouts { get; private set; }
     internal IReadOnlyList<CompiledModule> Modules => _modules;
 
+    // MicroJit 0.4.1 optimization and adaptive tiering presets:
+    // - BatchSimd is disabled because SharpES never invokes MicroJit's columnar InvokeBatch API.
+    // - Self-recursive scalar functions (fib/ack/tak) and long single-entry OSR loops (>= 4096 remaining trips
+    //   or unbounded while-loops) compile directly at O2 so their first native invocation runs optimized
+    //   (without waiting for 64 re-entries that a single-entry hot loop never hits).
+    // - Shorter/nested OSR loops and Tier 1A hot functions start at O1 (avoiding O2 compile latency on cold/medium
+    //   scripts such as Dromaeo/SunSpider) and promote asynchronously in the background to O2 once hot.
+    private const uint DirectO2MinRemainingTrips = 4096;
+
+    private static readonly OptimizationOptions DefaultO2Optimization =
+        OptimizationOptions.O2 with { BatchSimd = BatchSimdMode.Disabled };
+
+    private static readonly TieringOptions DefaultAdaptiveTiering =
+        TieringOptions.Default with
+        {
+            InitialTier = ExecutionTier.O1,
+            LoopInitialTier = ExecutionTier.O1,
+            TargetOptimization = DefaultO2Optimization,
+            HotThreshold = 64
+        };
+
     private CodeArena GetOrCreateCodeArena() => _codeArena ??= new CodeArena(slabSizeBytes: 64 * 1024);
+
+    internal CompilationOptions CreateCompilationOptions(bool isScalar = false, bool isOsrLoop = false, uint remainingTrips = 0)
+    {
+        var opts = _rt.Options;
+        if (opts.JitTiering.HasValue)
+        {
+            return new CompilationOptions
+            {
+                Backend = PreferredBackend,
+                RetainIr = false,
+                CodeArena = GetOrCreateCodeArena(),
+                Optimization = opts.JitOptimization ?? OptimizationOptions.O1,
+                Tiering = opts.JitTiering.Value
+            };
+        }
+
+        if (opts.JitOptimization.HasValue)
+        {
+            return new CompilationOptions
+            {
+                Backend = PreferredBackend,
+                RetainIr = false,
+                CodeArena = GetOrCreateCodeArena(),
+                Optimization = opts.JitOptimization.Value,
+                Tiering = TieringOptions.Disabled
+            };
+        }
+
+        bool compileDirectlyAtO2 = isScalar || (isOsrLoop && remainingTrips >= DirectO2MinRemainingTrips);
+        return new CompilationOptions
+        {
+            Backend = PreferredBackend,
+            RetainIr = false,
+            CodeArena = GetOrCreateCodeArena(),
+            Optimization = compileDirectlyAtO2 ? DefaultO2Optimization : OptimizationOptions.O1,
+            Tiering = compileDirectlyAtO2 ? TieringOptions.Disabled : DefaultAdaptiveTiering
+        };
+    }
+
+    internal async Task WaitForPendingTierUpsAsync(CancellationToken cancellationToken = default)
+    {
+        if (_disposed) return;
+        for (int i = 0; i < _modules.Count; i++)
+            await _modules[i].WaitForPendingTierUpsAsync(cancellationToken).ConfigureAwait(false);
+    }
 
     public MicroJitTier(JsRuntime rt, uint regCell)
     {
@@ -137,7 +203,7 @@ internal sealed class MicroJitTier : IDisposable
         {
             slot = new ScalarSlot();
             _scalars[funcIndex] = slot;
-            CompiledModule? mod = ScalarJitCompiler.TryCompile(_rt, funcIndex, GetOrCreateCodeArena());
+            CompiledModule? mod = ScalarJitCompiler.TryCompile(_rt, funcIndex, CreateCompilationOptions(isScalar: true));
             if (mod is not null)
             {
                 _modules.Add(mod);
@@ -242,7 +308,7 @@ internal sealed class MicroJitTier : IDisposable
         if (slot is null || slot.Compiled is null)
         {
             bool forceBoxed = slot is not null && slot.Recompiles >= 1;
-            CompiledJsFunction? compiled = BytecodeJitCompiler.TryCompileFunction(_rt, funcIndex, callBase, argc, GetOrCreateCodeArena(), forceBoxed);
+            CompiledJsFunction? compiled = BytecodeJitCompiler.TryCompileFunction(_rt, funcIndex, callBase, argc, CreateCompilationOptions(), forceBoxed);
             if (compiled is not null)
             {
                 _modules.Add(compiled.Module);
@@ -417,7 +483,9 @@ internal sealed class MicroJitTier : IDisposable
 
             bool forceBoxed = slot is not null && slot.Recompiles >= 1;
             CompiledOsrLoop? compiled = BytecodeJitCompiler.TryCompileOsrLoop(
-                _rt, frame, loopStart, loopEnd, MaxRegSlots, GetOrCreateCodeArena(), forceBoxed);
+                _rt, frame, loopStart, loopEnd, MaxRegSlots,
+                CreateCompilationOptions(isOsrLoop: true, remainingTrips: remainingTrips),
+                forceBoxed);
             if (compiled is not null)
             {
                 _modules.Add(compiled.Module);

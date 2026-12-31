@@ -528,4 +528,186 @@ public class MicroJitTests
         Assert.True(jitRt.JitTier!.JitCompiledFunctions >= 1);
         Assert.True(jitRt.JitTier!.JitInvocations > 100);
     }
+
+    [Theory]
+    [InlineData(OptimizationLevel.O0)]
+    [InlineData(OptimizationLevel.O1)]
+    [InlineData(OptimizationLevel.O2)]
+    [InlineData(OptimizationLevel.O3)]
+    [InlineData(OptimizationLevel.Os)]
+    [InlineData(OptimizationLevel.Oz)]
+    public void JitOptimization_AllPresets_MatchInterpreterResults(OptimizationLevel level)
+    {
+        const string code = """
+            function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+            function calc(o, x) { return ((o.a + x) * 3 - o.b) ^ x; }
+            let o = { a: 7, b: 2 };
+            let sum = 0;
+            for (let i = 0; i < 500; i++) {
+                o.a = (i & 31) + 1;
+                sum += calc(o, i & 7);
+            }
+            let d = 0.25;
+            for (let i = 0; i < 2000; i++) d = 3.75 * d * (1 - d);
+            fib(18) + ':' + sum + ':' + d.toFixed(10);
+            """;
+
+        using var interpRt = new JsRuntime(new RuntimeOptions { EnableJit = false });
+        string expected = ToText(interpRt, interpRt.Evaluate(code));
+
+        using var jitRt = new JsRuntime(new RuntimeOptions
+        {
+            EnableJit = true,
+            AllowJitInterpreterFallback = true,
+            JitThreshold = 20,
+            JitOptimization = OptimizationOptions.FromLevel(level)
+        });
+        string actual = ToText(jitRt, jitRt.Evaluate(code));
+
+        Assert.Equal(expected, actual);
+        Assert.NotEmpty(jitRt.JitTier!.Modules);
+        foreach (CompiledModule mod in jitRt.JitTier!.Modules)
+        {
+            Assert.Equal(level, mod.GetFunction(new FuncId(0)).CurrentOptimizationLevel);
+        }
+    }
+
+    [Fact]
+    public async Task JitTiering_ExplicitTiering_PromotesHotFunctionAndLoop()
+    {
+        const string code = """
+            function hotFn(a, b) {
+                return (a * 3 + b * 5) ^ (a + 17);
+            }
+            function hotLoop(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s += (i * 3) & 255;
+                }
+                return s;
+            }
+            let total = 0;
+            for (let k = 0; k < 200; k++) {
+                total += hotFn(k & 31, k & 15);
+                total += hotLoop(120);
+            }
+            total;
+            """;
+
+        using var interpRt = new JsRuntime(new RuntimeOptions { EnableJit = false });
+        string expected = ToText(interpRt, interpRt.Evaluate(code));
+
+        // Deterministic synchronous tiering O0/O1 -> O2
+        using var syncRt = new JsRuntime(new RuntimeOptions
+        {
+            EnableJit = true,
+            AllowJitInterpreterFallback = true,
+            JitThreshold = 10,
+            JitTiering = TieringOptions.Default with
+            {
+                HotThreshold = 16,
+                BackgroundCompilation = false
+            }
+        });
+        Assert.Equal(expected, ToText(syncRt, syncRt.Evaluate(code)));
+        Assert.NotEmpty(syncRt.JitTier!.Modules);
+        if (JitCompiler.IsNativeJitSupported)
+        {
+            Assert.Contains(syncRt.JitTier!.Modules, m => m.GetFunction(new FuncId(0)).CurrentOptimizationLevel == OptimizationLevel.O2);
+        }
+
+        // Asynchronous background tiering with WaitForPendingTierUpsAsync
+        using var asyncRt = new JsRuntime(new RuntimeOptions
+        {
+            EnableJit = true,
+            AllowJitInterpreterFallback = true,
+            JitThreshold = 10,
+            JitTiering = TieringOptions.Default with
+            {
+                InitialTier = ExecutionTier.O1,
+                LoopInitialTier = ExecutionTier.O1,
+                TargetOptimization = OptimizationOptions.O2 with { BatchSimd = BatchSimdMode.Disabled },
+                HotThreshold = 16,
+                BackgroundCompilation = true
+            }
+        });
+        Assert.Equal(expected, ToText(asyncRt, asyncRt.Evaluate(code)));
+        await asyncRt.JitTier!.WaitForPendingTierUpsAsync(TestContext.Current.CancellationToken);
+        if (JitCompiler.IsNativeJitSupported)
+        {
+            Assert.Contains(asyncRt.JitTier!.Modules, m => m.GetFunction(new FuncId(0)).CurrentOptimizationLevel == OptimizationLevel.O2);
+        }
+    }
+
+    [Fact]
+    public async Task DefaultAdaptivePolicy_UsesDirectO2ForScalarAndLongLoops_AndTiersShortLoopsAndFunctions()
+    {
+        if (!JitCompiler.IsNativeJitSupported)
+            return;
+
+        // 1. Self-recursive scalar function compiles directly at O2 on first call
+        using (var rt = new JsRuntime(new RuntimeOptions { EnableJit = true }))
+        {
+            Assert.Equal("6765", ToText(rt, rt.Evaluate("function fib(n) { return n < 2 ? n : fib(n-1) + fib(n-2); } fib(20);")));
+            var mod = Assert.Single(rt.JitTier!.Modules);
+            Assert.Equal(OptimizationLevel.O2, mod.GetFunction(new FuncId(0)).CurrentOptimizationLevel);
+        }
+
+        // 2. Long single-entry OSR loop (>= 4096 remaining trips) compiles directly at O2 on first entry
+        using (var rt = new JsRuntime(new RuntimeOptions { EnableJit = true }))
+        {
+            Assert.Equal("49995000", ToText(rt, rt.Evaluate("let s = 0; for (let i = 0; i < 10000; i++) s += i; s;")));
+            var mod = Assert.Single(rt.JitTier!.Modules);
+            Assert.Equal(OptimizationLevel.O2, mod.GetFunction(new FuncId(0)).CurrentOptimizationLevel);
+        }
+
+        // 3. Tier 1A hot function starts at O1 and promotes asynchronously to O2 after HotThreshold calls
+        using (var rt = new JsRuntime(new RuntimeOptions { EnableJit = true, JitThreshold = 10 }))
+        {
+            rt.Evaluate("""
+                function addMix(o, a, b) {
+                    let x = o.x + a;
+                    let y = o.y - b;
+                    return (x * 3 + y) ^ a;
+                }
+                let obj = { x: 10, y: 20 };
+                let s = 0;
+                for (let i = 0; i < 20; i++) s += addMix(obj, i & 7, i & 3);
+                """);
+
+            var mod = Assert.Single(rt.JitTier!.Modules);
+            Assert.Equal(OptimizationLevel.O1, mod.GetFunction(new FuncId(0)).CurrentOptimizationLevel);
+
+            // Cross HotThreshold (64) to trigger background promotion to O2
+            rt.Evaluate("for (let i = 0; i < 100; i++) s += addMix(obj, i & 7, i & 3);");
+
+            await rt.JitTier!.WaitForPendingTierUpsAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(OptimizationLevel.O2, mod.GetFunction(new FuncId(0)).CurrentOptimizationLevel);
+        }
+
+        // 4. Shorter OSR loop (< 4096 remaining trips) starts at O1 and promotes asynchronously to O2 once hot
+        using (var rt = new JsRuntime(new RuntimeOptions { EnableJit = true, JitThreshold = 10 }))
+        {
+            rt.Evaluate("""
+                let log = [], total = 0;
+                function runBatch(reps) {
+                    for (let k = 0; k < reps; k++) {
+                        log.push(k); // keeps outer loop interpreted so inner OSR loop is re-entered each rep
+                        let s = 0;
+                        for (let i = 0; i < 100; i++) s += (i * 3) & 255;
+                        total += s;
+                    }
+                }
+                runBatch(1);
+                """);
+
+            var mod = Assert.Single(rt.JitTier!.Modules);
+            Assert.Equal(OptimizationLevel.O1, mod.GetFunction(new FuncId(0)).CurrentOptimizationLevel);
+
+            rt.Evaluate("runBatch(80);");
+
+            await rt.JitTier!.WaitForPendingTierUpsAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(OptimizationLevel.O2, mod.GetFunction(new FuncId(0)).CurrentOptimizationLevel);
+        }
+    }
 }

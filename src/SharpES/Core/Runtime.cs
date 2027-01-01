@@ -446,10 +446,7 @@ public sealed partial class JsRuntime : IDisposable
 
         if (Options.EnableJit && (MicroJit.Runtime.JitCompiler.IsNativeJitSupported || Options.AllowJitInterpreterFallback))
         {
-            uint regCell = Alloc((uint)(MicroJitTier.MaxRegSlots + 1));
-            Heap.Items[(int)regCell] = (uint)MicroJitTier.MaxRegSlots | ((ulong)KIND_RAW << 32);
-            Consts.Push(JsValue.Cell(regCell));
-            JitTier = new MicroJitTier(this, regCell);
+            JitTier = new MicroJitTier(this);
             JitState = JitTier;
         }
 

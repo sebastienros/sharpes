@@ -418,9 +418,20 @@ public class MicroJitTests
             JsValue res = rt.Evaluate(ReadKernel(kernel));
             Assert.False(res.IsEmpty, $"Kernel '{kernel}' failed");
         }
+        // Also exercise cooperative ObjPtr string interop (Latin/Wide) and >4-param Tier 1A stack window IR
+        JsValue interopRes = rt.Evaluate("""
+            function sum6(a, b, c, d, e, f) { return a + b + c + d + e + f; }
+            let s = 'abcdef0123456789'.repeat(10);
+            let h = 5381;
+            for (let i = 0; i < s.length; i++) h = (h * 33 ^ s.charCodeAt(i)) >>> 0;
+            let k = 0;
+            for (let i = 0; i < 80; i++) k += sum6(i, 1, 2, 3, 4, 5);
+            h + k;
+            """);
+        Assert.False(interopRes.IsEmpty);
 
         var tier = rt.JitTier!;
-        Assert.True(tier.Modules.Count >= 9, $"Expected >= 9 compiled modules, got {tier.Modules.Count}");
+        Assert.True(tier.Modules.Count >= 11, $"Expected >= 11 compiled modules, got {tier.Modules.Count}");
 
         foreach (CompiledModule mod in tier.Modules)
         {
@@ -709,5 +720,242 @@ public class MicroJitTests
             await rt.JitTier!.WaitForPendingTierUpsAsync(TestContext.Current.CancellationToken);
             Assert.Equal(OptimizationLevel.O2, mod.GetFunction(new FuncId(0)).CurrentOptimizationLevel);
         }
+    }
+
+    [Fact]
+    public void Tier1A_ManyParameters_ReadsStackViaCooperativeObjPtr()
+    {
+        const string code = """
+            function mix7(a, b, c, d, e, f, g) {
+                return ((a + b * 3 + c * 5) ^ (d + e * 7)) + (f - g);
+            }
+            function mixObj6(o, a, b, c, d, e) {
+                return o.x + a * 2 + b * 3 + c * 5 + d * 7 + e * 11;
+            }
+            let obj = { x: 42 };
+            let sum = 0;
+            for (let i = 0; i < 120; i++) {
+                sum += mix7(i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6);
+                sum += mixObj6(obj, i & 7, i & 3, i & 15, i & 1, (i >> 1) & 7);
+            }
+            // Trigger type-change deopt on >4-param Tier 1A function (double args after int specialization)
+            for (let i = 0; i < 30; i++) {
+                sum += mix7(i + 0.5, 1.5, 2.5, 3, 4, 5.25, 6.75);
+            }
+            sum.toFixed(4);
+            """;
+
+        using var interpRt = new JsRuntime(new RuntimeOptions { EnableJit = false });
+        string expected = ToText(interpRt, interpRt.Evaluate(code));
+
+        using var jitRt = new JsRuntime(new RuntimeOptions { EnableJit = true, AllowJitInterpreterFallback = true, JitThreshold = 20 });
+        string actual = ToText(jitRt, jitRt.Evaluate(code));
+
+        Assert.Equal(expected, actual);
+        Assert.True(jitRt.JitTier!.JitCompiledFunctions >= 2, $"Expected >= 2 compiled >4-param functions, got {jitRt.JitTier!.JitCompiledFunctions}");
+        Assert.True(jitRt.JitTier!.JitInvocations > 100);
+    }
+
+    [Fact]
+    public void StringInterop_CharCodeAtCharAtAndIndexing_Latin1WideRopeAndOutOfBounds()
+    {
+        const string code = """
+            function hashStr(s) {
+                let h = 5381;
+                for (let i = 0; i < s.length; i++) {
+                    h = (h * 33 ^ s.charCodeAt(i)) >>> 0;
+                }
+                return h;
+            }
+            function scanDirect(s) {
+                let acc = 0;
+                let lastCh = '';
+                for (let i = 0; i < s.length; i++) {
+                    let c = s[i];
+                    let c2 = s.charAt(i);
+                    if (c !== c2) return -1;
+                    acc += s.charCodeAt(i);
+                    lastCh = c2;
+                }
+                return acc + ':' + lastCh + ':' + s.charCodeAt() + ':' + s.charCodeAt(-1) + ':' + s.charCodeAt(s.length) + ':' + s.charAt(-1) + ':' + s.charAt(s.length) + ':' + s[s.length];
+            }
+            function readPair(s, i) {
+                return s.charCodeAt(i) + s.charCodeAt(i + 1);
+            }
+
+            let latin = 'The quick brown fox jumps over the lazy dog 0123456789!'.repeat(4);
+            let r1 = hashStr(latin);
+            let r2 = scanDirect(latin);
+
+            // Warm Tier 1A string function
+            let pairSum = 0;
+            for (let i = 0; i < 80; i++) pairSum += readPair(latin, i % 100);
+
+            // Now exercise UTF-16 wide strings (Wide.Items starts null before any wide string exists!)
+            let wide = 'abc\u20ACdef\u03A9ghi'.repeat(20);
+            let r3 = hashStr(wide);
+            let r4 = scanDirect(wide);
+            let r5 = readPair(wide, 2); // 'c' + '€' (99 + 8364)
+
+            // Unflattened rope string passed directly into compiled loop and Tier 1A function
+            let rope = '';
+            for (let i = 0; i < 12; i++) rope += 'chunk_' + i + '|';
+            let r6 = hashStr(rope);
+            let r7 = readPair(rope, 0);
+
+            [r1, r2, pairSum, r3, r4, r5, r6, r7].join(' / ');
+            """;
+
+        using var interpRt = new JsRuntime(new RuntimeOptions { EnableJit = false });
+        string expected = ToText(interpRt, interpRt.Evaluate(code));
+
+        using var jitRt = new JsRuntime(new RuntimeOptions { EnableJit = true, AllowJitInterpreterFallback = true, JitThreshold = 20 });
+        string actual = ToText(jitRt, jitRt.Evaluate(code));
+
+        Assert.Equal(expected, actual);
+        Assert.True(jitRt.JitTier!.JitCompiledLoops >= 2, $"Expected compiled string OSR loops, got {jitRt.JitTier!.JitCompiledLoops}");
+        Assert.True(jitRt.JitTier!.JitCompiledFunctions >= 1, $"Expected compiled Tier 1A string function, got {jitRt.JitTier!.JitCompiledFunctions}");
+    }
+
+    [Fact]
+    public void StringInterop_PrototypeMutation_InvalidatesEpochAndDeopts()
+    {
+        const string code = """
+            function sumCodes(s) {
+                let total = 0;
+                for (let i = 0; i < s.length; i++) {
+                    total += s.charCodeAt(i);
+                }
+                return total;
+            }
+            function firstCode(s) {
+                return s.charCodeAt(0);
+            }
+            let s = 'abcdefghij'.repeat(10);
+            let beforeLoop = sumCodes(s);
+            let beforeFn = 0;
+            for (let i = 0; i < 60; i++) beforeFn += firstCode(s);
+
+            String.prototype.charCodeAt = function() { return 7; };
+
+            let afterLoop = sumCodes(s);
+            let afterFn = firstCode(s);
+            beforeLoop + ':' + beforeFn + ':' + afterLoop + ':' + afterFn;
+            """;
+
+        using var interpRt = new JsRuntime(new RuntimeOptions { EnableJit = false });
+        string expected = ToText(interpRt, interpRt.Evaluate(code));
+
+        using var jitRt = new JsRuntime(new RuntimeOptions { EnableJit = true, AllowJitInterpreterFallback = true, JitThreshold = 20 });
+        string actual = ToText(jitRt, jitRt.Evaluate(code));
+
+        Assert.Equal(expected, actual);
+        Assert.EndsWith(":700:7", actual);
+    }
+
+    [Fact]
+    public void BitwiseToInt32_LargeDoublesAndUnsignedRightShift_ZeroBailout()
+    {
+        const string code = """
+            (function() {
+                let s = 'div|0|card wide active|span|0|size-0|p|null|'.repeat(4);
+                let total = 0;
+                for (let round = 0; round < 20; round++) {
+                    let h = 5381;
+                    for (let i = 0; i < s.length; i++) {
+                        h = (h * 33 ^ s.charCodeAt(i)) >>> 0;
+                    }
+                    total = (total + h) | 0;
+                }
+                let mask = 0xffffffff;
+                let m = 0;
+                for (let i = 0; i < 200; i++) {
+                    let d = (i * 10000000.25) - 50000000.75;
+                    m = (m + ((d & mask) ^ (~d))) | 0;
+                }
+                // Edge cases outside [-2^53, 2^53] and NaN/Infinity must match JS ToInt32 via bailout
+                let edges = [NaN, Infinity, -Infinity, 1e20, -1e20];
+                let eSum = 0;
+                for (let i = 0; i < 60; i++) {
+                    let v = i < 55 ? i * 1.5 : edges[i - 55];
+                    eSum = (eSum + (v | 0)) | 0;
+                }
+                return total + ':' + m + ':' + eSum;
+            })();
+            """;
+
+        using var interpRt = new JsRuntime(new RuntimeOptions { EnableJit = false });
+        string expected = ToText(interpRt, interpRt.Evaluate(code));
+
+        using var jitRt = new JsRuntime(new RuntimeOptions { EnableJit = true, AllowJitInterpreterFallback = true, JitThreshold = 20 });
+        string actual = ToText(jitRt, jitRt.Evaluate(code));
+
+        Assert.Equal(expected, actual);
+        Assert.True(jitRt.JitTier!.JitCompiledLoops >= 2);
+    }
+
+    [Fact]
+    public void Osr_CooperativeFuelSlicePause_PreservesStackRegisters()
+    {
+        // Cross the 50,000-iteration deadline cooperative fuel slice boundary on both heap-free (InvokeWithObject)
+        // and heap-using (InvokeWithReadOnlyBytesAndObject) OSR loops.
+        const string code = """
+            (function() {
+                let s = 0;
+                for (let i = 0; i < 160000; i++) {
+                    s = (s + (i & 15)) | 0;
+                }
+                let arr = [3, 5, 7, 11];
+                let h = 0;
+                for (let i = 0; i < 160000; i++) {
+                    h = (h + arr[i & 3]) | 0;
+                }
+                return s + ':' + h;
+            })();
+            """;
+
+        using var interpRt = new JsRuntime(new RuntimeOptions { EnableJit = false });
+        string expected = ToText(interpRt, interpRt.Evaluate(code));
+
+        using var jitRt = new JsRuntime(new RuntimeOptions { EnableJit = true, AllowJitInterpreterFallback = true, TimeoutMs = 30_000 });
+        string actual = ToText(jitRt, jitRt.Evaluate(code));
+
+        Assert.Equal(expected, actual);
+        Assert.True(jitRt.JitTier!.JitCompiledLoops >= 2);
+        Assert.True(jitRt.JitTier!.JitInvocations >= 6, $"Expected cooperative fuel-slice pause & resume invocations >= 6, got {jitRt.JitTier!.JitInvocations}");
+        Assert.Equal(0, jitRt.JitTier!.JitBailouts);
+    }
+
+    [Fact]
+    public void StringInterop_SingleCharStrictEquality_MatchesInterpreterIncludingNonCharCells()
+    {
+        const string code = """
+            (function() {
+                let s = 'AbCdEfGhIjKlMnOpQrStUvWxYz'.repeat(8);
+                let hits = 0;
+                for (let i = 0; i < s.length; i++) {
+                    if (s[i] === 'A') hits += 3;
+                    if (s.charAt(i) !== 'Z') hits += 1;
+                }
+                // Mix CHAR_CELLS strings, multi-char strings, and non-strings in a loop comparing === 'A'
+                let mixed = ['A', 'B', 'AA', 65, null, undefined, true, 'A'];
+                let mHits = 0;
+                for (let i = 0; i < 80; i++) {
+                    let v = mixed[i & 7];
+                    if (v === 'A') mHits++;
+                    if (v !== 'B') mHits += 2;
+                }
+                return hits + ':' + mHits;
+            })();
+            """;
+
+        using var interpRt = new JsRuntime(new RuntimeOptions { EnableJit = false });
+        string expected = ToText(interpRt, interpRt.Evaluate(code));
+
+        using var jitRt = new JsRuntime(new RuntimeOptions { EnableJit = true, AllowJitInterpreterFallback = true, JitThreshold = 20 });
+        string actual = ToText(jitRt, jitRt.Evaluate(code));
+
+        Assert.Equal(expected, actual);
+        Assert.True(jitRt.JitTier!.JitCompiledLoops >= 1);
     }
 }

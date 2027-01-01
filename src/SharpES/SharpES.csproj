@@ -5,7 +5,7 @@
     <IsPackable>true</IsPackable>
     <PackageId>SharpES</PackageId>
     <!-- The version: VersionPrefix here; CI previews add VersionSuffix (preview.<run>), a release tag sets Version. -->
-    <VersionPrefix>0.1.0</VersionPrefix>
+    <VersionPrefix>0.1.1</VersionPrefix>
     <Authors>Sébastien Ros</Authors>
     <Copyright>Copyright (c) 2026 Sébastien Ros. Portions Copyright (c) 2026 Context.dev and Blood Browser contributors.</Copyright>
     <PackageDescription>Sharp EcmaScript (SharpES) — a high-performance ECMAScript engine for .NET 11 ported from context-dot-dev/blood-browser, featuring arena-based memory, compact NaN-boxed values, specialized register bytecode, aggressive lazy evaluation, Regine RegExp support, and an optional opt-out MicroJit tiered JIT.</PackageDescription>

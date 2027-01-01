@@ -12,13 +12,17 @@ namespace SharpES.Jit;
 /// Optional, opt-out Tiered MicroJit compiler for SharpES (<see cref="RuntimeOptions.EnableJit"/>).
 /// <para>
 /// Tier 1A: Hot function compiler — self-recursive integer scalar functions (<c>fib</c>) compiled to
-/// native ARM64/x64 <c>CallLocalI64</c> recursion, plus hot leaf/property/closure functions.
+/// native ARM64/x64 <c>CallLocalI64</c> recursion, plus hot leaf/property/closure/string functions
+/// using MicroJit 0.4.2 typed span (<c>InvokeWithSpan&lt;ulong&gt;</c>) and cooperative <c>ObjPtr</c> interop.
 /// </para>
 /// <para>
 /// Tier 1B: On-Stack Replacement (OSR) hot loop compiler — compiles hot loop regions directly against
-/// SharpES's flat arena heap (<c>BufferId(0)</c>) using a GC-rooted <c>KIND_RAW</c> register transfer
-/// cell, unboxed <c>I32</c>/<c>F64</c> locals, monomorphic/4-way polymorphic shape guards, dense array
-/// guards, inlined <c>Leaf</c>/<c>InlineExpr</c> calls, and exact instruction-level bailout resumption.
+/// SharpES's managed register stack (<c>Stack.Items</c> via cooperative <c>ObjPtr</c> + hoisted
+/// <c>ObjSliceWindow</c>), flat arena heap (<c>BufferId(0)</c> only when needed), and string arenas
+/// (<c>Latin.Items</c>/<c>Wide.Items</c> via zero-reflection <c>JitField</c> offsets), with unboxed
+/// <c>I32</c>/<c>F64</c> locals, monomorphic/4-way polymorphic shape guards, dense array guards,
+/// inlined <c>Leaf</c>/<c>InlineExpr</c>/<c>charCodeAt</c>/<c>charAt</c> calls, and exact instruction-level
+/// bailout resumption.
 /// </para>
 /// </summary>
 internal sealed class MicroJitTier : IDisposable
@@ -63,7 +67,7 @@ internal sealed class MicroJitTier : IDisposable
     }
 
     private readonly JsRuntime _rt;
-    private readonly uint _regCell;
+    private readonly RuntimeInteropLayout _layout;
     private readonly ushort _jitThreshold;
     private CodeArena? _codeArena;
     private readonly List<CompiledModule> _modules = new();
@@ -86,7 +90,7 @@ internal sealed class MicroJitTier : IDisposable
     public long JitBailouts { get; private set; }
     internal IReadOnlyList<CompiledModule> Modules => _modules;
 
-    // MicroJit 0.4.1 optimization and adaptive tiering presets:
+    // MicroJit 0.4.2 optimization and adaptive tiering presets:
     // - BatchSimd is disabled because SharpES never invokes MicroJit's columnar InvokeBatch API.
     // - Self-recursive scalar functions (fib/ack/tak) and long single-entry OSR loops (>= 4096 remaining trips
     //   or unbounded while-loops) compile directly at O2 so their first native invocation runs optimized
@@ -109,7 +113,12 @@ internal sealed class MicroJitTier : IDisposable
 
     private CodeArena GetOrCreateCodeArena() => _codeArena ??= new CodeArena(slabSizeBytes: 64 * 1024);
 
-    internal CompilationOptions CreateCompilationOptions(bool isScalar = false, bool isOsrLoop = false, uint remainingTrips = 0)
+    internal CompilationOptions CreateCompilationOptions(
+        bool isScalar = false,
+        bool isOsrLoop = false,
+        uint remainingTrips = 0,
+        bool usesStrings = false,
+        int instrCount = 0)
     {
         var opts = _rt.Options;
         if (opts.JitTiering.HasValue)
@@ -136,7 +145,10 @@ internal sealed class MicroJitTier : IDisposable
             };
         }
 
-        bool compileDirectlyAtO2 = isScalar || (isOsrLoop && remainingTrips >= DirectO2MinRemainingTrips);
+        bool directO2Loop = isOsrLoop &&
+            remainingTrips >= DirectO2MinRemainingTrips &&
+            (remainingTrips != uint.MaxValue || (!usesStrings && instrCount <= 20));
+        bool compileDirectlyAtO2 = isScalar || directO2Loop;
         return new CompilationOptions
         {
             Backend = PreferredBackend,
@@ -154,10 +166,10 @@ internal sealed class MicroJitTier : IDisposable
             await _modules[i].WaitForPendingTierUpsAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    public MicroJitTier(JsRuntime rt, uint regCell)
+    public MicroJitTier(JsRuntime rt)
     {
         _rt = rt;
-        _regCell = regCell;
+        _layout = RuntimeInteropLayout.GetOrInit(rt);
         _jitThreshold = (ushort)Math.Clamp(rt.Options.JitThreshold, 1, ushort.MaxValue);
     }
 
@@ -308,7 +320,7 @@ internal sealed class MicroJitTier : IDisposable
         if (slot is null || slot.Compiled is null)
         {
             bool forceBoxed = slot is not null && slot.Recompiles >= 1;
-            CompiledJsFunction? compiled = BytecodeJitCompiler.TryCompileFunction(_rt, funcIndex, callBase, argc, CreateCompilationOptions(), forceBoxed);
+            CompiledJsFunction? compiled = BytecodeJitCompiler.TryCompileFunction(_rt, funcIndex, callBase, argc, _layout, CreateCompilationOptions(), forceBoxed);
             if (compiled is not null)
             {
                 _modules.Add(compiled.Module);
@@ -336,6 +348,9 @@ internal sealed class MicroJitTier : IDisposable
         }
 
         JsValue[] stack = _rt.Stack.Items;
+        if (cf.UsesObjArg && cf.ParamCount > 0 && (ulong)callBase + 2UL + cf.ParamCount > (ulong)stack.Length)
+            return JsValue.Empty;
+
         JsValue thisVal = stack[(int)(callBase + 1)];
         if (cf.NeedsThis)
         {
@@ -352,19 +367,12 @@ internal sealed class MicroJitTier : IDisposable
             }
         }
 
-        long a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-        int idx = 0;
-        if (cf.NeedsEnv) SetArg(ref a0, ref a1, ref a2, ref a3, idx++, unchecked((long)_rt.Heap.Items[(int)(f.Ix + 3)]));
-        if (cf.NeedsThis) SetArg(ref a0, ref a1, ref a2, ref a3, idx++, unchecked((long)thisVal.Bits));
-        for (uint p = 0; p < cf.ParamCount; p++)
-            SetArg(ref a0, ref a1, ref a2, ref a3, idx++, unchecked((long)stack[(int)(callBase + 2 + p)].Bits));
-
         bool hasDeadline = _rt.DeadlineTicks != 0;
         if (hasDeadline != cf.LastHadDeadline)
         {
             cf.Handle.SetOptions(new ExecutionOptions
             {
-                Fuel = hasDeadline ? 100_000 : 10_000_000,
+                Fuel = hasDeadline ? 50_000 : (cf.UsesObjArg ? 250_000 : 10_000_000),
                 MaxRecursionDepth = 64,
                 SuppressGcTransition = !cf.HasBackedge
             });
@@ -374,9 +382,48 @@ internal sealed class MicroJitTier : IDisposable
         JitInvocations++;
         try
         {
-            long res = cf.UsesHeap
-                ? cf.Handle.InvokeWithBytes(MemoryMarshal.AsBytes(_rt.Heap.AsSpan()), a0, a1, a2, a3)
-                : cf.Handle.InvokeI64(a0, a1, a2, a3);
+            long res;
+            if (cf.UsesObjArg)
+            {
+                long envBits = cf.NeedsEnv ? unchecked((long)_rt.Heap.Items[(int)(f.Ix + 3)]) : 0L;
+                long thisBits = cf.NeedsThis ? unchecked((long)thisVal.Bits) : 0L;
+                object obj0 = cf.UsesStrings ? (object)_rt : stack;
+                if (!cf.UsesHeap)
+                {
+                    res = cf.Handle.InvokeWithObject(obj0, callBase, envBits, thisBits);
+                }
+                else if (cf.WritesHeap)
+                {
+                    res = cf.Handle.InvokeWithBytesAndObject(MemoryMarshal.AsBytes(_rt.Heap.AsSpan()), obj0, callBase, envBits, thisBits);
+                }
+                else
+                {
+                    res = cf.Handle.InvokeWithReadOnlyBytesAndObject(MemoryMarshal.AsBytes(_rt.Heap.AsSpan()), obj0, callBase, envBits, thisBits);
+                }
+            }
+            else
+            {
+                long a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+                int idx = 0;
+                if (cf.NeedsEnv) SetArg(ref a0, ref a1, ref a2, ref a3, idx++, unchecked((long)_rt.Heap.Items[(int)(f.Ix + 3)]));
+                if (cf.NeedsThis) SetArg(ref a0, ref a1, ref a2, ref a3, idx++, unchecked((long)thisVal.Bits));
+                for (uint p = 0; p < cf.ParamCount; p++)
+                    SetArg(ref a0, ref a1, ref a2, ref a3, idx++, unchecked((long)stack[(int)(callBase + 2 + p)].Bits));
+
+                if (!cf.UsesHeap)
+                {
+                    res = cf.Handle.InvokeI64(a0, a1, a2, a3);
+                }
+                else if (cf.WritesHeap)
+                {
+                    res = cf.Handle.InvokeWithSpan(_rt.Heap.AsSpan(), a0, a1, a2, a3);
+                }
+                else
+                {
+                    res = cf.Handle.InvokeWithReadOnlySpan((ReadOnlySpan<ulong>)_rt.Heap.AsSpan(), a0, a1, a2, a3);
+                }
+            }
+
             if (res != EMPTY_BITS_I64)
                 return new JsValue(unchecked((ulong)res));
         }
@@ -483,8 +530,9 @@ internal sealed class MicroJitTier : IDisposable
 
             bool forceBoxed = slot is not null && slot.Recompiles >= 1;
             CompiledOsrLoop? compiled = BytecodeJitCompiler.TryCompileOsrLoop(
-                _rt, frame, loopStart, loopEnd, MaxRegSlots,
-                CreateCompilationOptions(isOsrLoop: true, remainingTrips: remainingTrips),
+                _rt, frame, loopStart, loopEnd, MaxRegSlots, _layout,
+                (usesStr, instrCount) => CreateCompilationOptions(
+                    isOsrLoop: true, remainingTrips: remainingTrips, usesStrings: usesStr, instrCount: instrCount),
                 forceBoxed);
             if (compiled is not null)
             {
@@ -527,12 +575,8 @@ internal sealed class MicroJitTier : IDisposable
             return false;
         }
 
-        if ((ulong)_rt.Heap.Count * 8UL > int.MaxValue)
-            return false;
-
-        long regCellByteOff = ((long)_regCell + 1L) << 3;
         bool hasDeadline = _rt.DeadlineTicks != 0;
-        long fuelSlice = hasDeadline ? 50_000L : 10_000_000L;
+        long fuelSlice = hasDeadline ? 50_000L : 2_000_000L;
         if (hasDeadline != loop.LastHadDeadline)
         {
             loop.Handle.SetOptions(new ExecutionOptions
@@ -544,22 +588,35 @@ internal sealed class MicroJitTier : IDisposable
         }
 
         uint baseReg = frame.Base;
-        int cellBase = (int)_regCell + 1;
-        uint[] liveRegs = loop.LiveRegs;
 
         while (true)
         {
-            ulong[] heap = _rt.Heap.Items;
             JsValue[] stack = _rt.Stack.Items;
-            for (int i = 0; i < liveRegs.Length; i++)
-                heap[cellBase + i] = stack[(int)(baseReg + liveRegs[i])].Bits;
+            if ((ulong)baseReg + loop.MaxReg >= (ulong)stack.Length)
+                return false;
+            if (loop.UsesHeap && (ulong)_rt.Heap.Count * 8UL > int.MaxValue)
+                return false;
 
             JitInvocations++;
             long ret;
             try
             {
-                Span<byte> heapBytes = MemoryMarshal.AsBytes(_rt.Heap.AsSpan());
-                ret = loop.Handle.InvokeWithBytes(heapBytes, regCellByteOff, fuelSlice, 0, 0);
+                if (!loop.UsesHeap)
+                {
+                    ret = loop.Handle.InvokeWithObject(stack, baseReg, fuelSlice);
+                }
+                else if (loop.WritesHeap)
+                {
+                    Span<byte> heapBytes = MemoryMarshal.AsBytes(_rt.Heap.AsSpan());
+                    object obj0 = loop.UsesStrings ? (object)_rt : stack;
+                    ret = loop.Handle.InvokeWithBytesAndObject(heapBytes, obj0, baseReg, fuelSlice);
+                }
+                else
+                {
+                    ReadOnlySpan<byte> heapBytes = MemoryMarshal.AsBytes(_rt.Heap.AsSpan());
+                    object obj0 = loop.UsesStrings ? (object)_rt : stack;
+                    ret = loop.Handle.InvokeWithReadOnlyBytesAndObject(heapBytes, obj0, baseReg, fuelSlice);
+                }
             }
             catch (JitTrapException ex)
             {
@@ -575,8 +632,8 @@ internal sealed class MicroJitTier : IDisposable
 
             if (ret >= 0)
             {
-                // Normal loop exit: low 32 bits = nextPc, upper bits = backedge trip count
-                CopyBack(heap, stack, baseReg, cellBase, liveRegs);
+                // Normal loop exit: low 32 bits = nextPc, upper bits = backedge trip count.
+                // Modified registers were written directly back into Stack.Items via ObjSliceWindow.
                 if (!slot.Profitable)
                 {
                     uint trips = (uint)((ulong)ret >> 32);
@@ -588,7 +645,7 @@ internal sealed class MicroJitTier : IDisposable
                     }
                     else if (slot.SampleEntries >= ProfitabilitySampleEntries)
                     {
-                        // Average < 6 backedges per OSR entry -> transfer overhead outweighs native execution.
+                        // Average < 6 backedges per OSR entry -> entry overhead outweighs native execution.
                         RejectLoop(loopEnd, slot);
                     }
                 }
@@ -601,9 +658,8 @@ internal sealed class MicroJitTier : IDisposable
 
             if (tag == OSR_FUEL_PAUSE)
             {
-                // Clean safepoint pause: copy back to Stack BEFORE Safepoint/GC!
+                // Clean safepoint pause: modified registers are already spilled to Stack.Items!
                 slot.Profitable = true;
-                CopyBack(heap, stack, baseReg, cellBase, liveRegs);
                 _rt.Safepoint();
                 if (!_rt.Poll())
                 {
@@ -611,7 +667,7 @@ internal sealed class MicroJitTier : IDisposable
                     return true;
                 }
                 if ((loop.UsesEpoch && _rt.Epoch != loop.CompiledEpoch) ||
-                    (ulong)_rt.Heap.Count * 8UL > int.MaxValue)
+                    (loop.UsesHeap && (ulong)_rt.Heap.Count * 8UL > int.MaxValue))
                 {
                     nextPc = resumePc;
                     return true;
@@ -622,12 +678,8 @@ internal sealed class MicroJitTier : IDisposable
                 return true;
             }
 
-            if (tag == OSR_BAIL_SPILL || tag == OSR_BAIL_NOREOPT)
-            {
-                CopyBack(heap, stack, baseReg, cellBase, liveRegs);
-            }
-            // else OSR_BAIL_NOSPILL: entry guard failed before mutating anything
-
+            // OSR_BAIL_SPILL / OSR_BAIL_NOREOPT already spilled directly to Stack.Items;
+            // OSR_BAIL_NOSPILL failed an entry guard before mutating any register.
             JitBailouts++;
             slot.Bailouts++;
 
@@ -687,13 +739,6 @@ internal sealed class MicroJitTier : IDisposable
         Array.Resize(ref _loopHits, newLen);
         Array.Resize(ref _loopShortMisses, newLen);
         Array.Resize(ref _loops, newLen);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void CopyBack(ulong[] heap, JsValue[] stack, uint baseReg, int cellBase, uint[] liveRegs)
-    {
-        for (int i = 0; i < liveRegs.Length; i++)
-            stack[(int)(baseReg + liveRegs[i])] = new JsValue(heap[cellBase + i]);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

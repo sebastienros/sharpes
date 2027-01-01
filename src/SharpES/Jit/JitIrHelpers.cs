@@ -54,8 +54,11 @@ internal static class JitIrHelpers
 
     public const long TAG_INT_I32 = (long)JsValue.TAG_INT;
     public const long TAG_OBJECT_I32 = (long)JsValue.TAG_OBJECT;
+    public const long TAG_STRING_I32 = (long)JsValue.TAG_STRING;
 
     public const long INT_BITS_I64 = unchecked((long)JsValue.INT_BITS);
+    public const long STRING_BITS_I64 = unchecked((long)JsValue.STRING_BITS);
+    public const long EMPTY_STRING_BITS_I64 = unchecked((long)(JsValue.STRING_BITS | 2UL));
     public const long UNDEFINED_BITS_I64 = unchecked((long)JsValue.SPECIAL_BITS);
     public const long NULL_BITS_I64 = unchecked((long)0xFFFA_0000_0000_0001UL);
     public const long FALSE_BITS_I64 = unchecked((long)0xFFFA_0000_0000_0002UL);
@@ -63,6 +66,9 @@ internal static class JitIrHelpers
     public const long EMPTY_BITS_I64 = unchecked((long)0xFFFA_0000_0000_0004UL);
     public const long CANONICAL_NAN_BITS_I64 = 0x7FF8_0000_0000_0000L;
     public const long NEG_ZERO_BITS_I64 = unchecked((long)0x8000_0000_0000_0000UL);
+
+    public const int HF_WIDE_HI32 = (int)(HF_WIDE >> 32);
+    public const int HF_ROPE_HI32 = (int)(HF_ROPE >> 32);
 
     // Return value encoding for OSR loops (top 3 bits):
     // >= 0: normal exit to targetPc
@@ -147,6 +153,9 @@ internal static class JitIrHelpers
     public static ValI32 IsObject(IrFunctionBuilder fn, ValI64 bits) =>
         fn.Eq(ExtractTag(fn, bits), fn.ConstI32((int)JsValue.TAG_OBJECT));
 
+    public static ValI32 IsString(IrFunctionBuilder fn, ValI64 bits) =>
+        fn.Eq(ExtractTag(fn, bits), fn.ConstI32((int)JsValue.TAG_STRING));
+
     public static ValI32 IsBool(IrFunctionBuilder fn, ValI64 bits) =>
         fn.Eq(fn.Or(bits, fn.ConstI64(1)), fn.ConstI64(TRUE_BITS_I64));
 
@@ -163,6 +172,12 @@ internal static class JitIrHelpers
 
     public static ValI64 BoxBool(IrFunctionBuilder fn, ValI32 cond01) =>
         fn.Or(fn.ConstI64(FALSE_BITS_I64), fn.ToI64Unsigned(cond01));
+
+    /// <summary>Returns the pre-allocated single-character Latin-1 string JsValue for code unit <paramref name="ch"/> (0..255).</summary>
+    public static ValI64 BoxSingleLatinChar(IrFunctionBuilder fn, ValI32 ch) =>
+        fn.Or(
+            fn.ConstI64(STRING_BITS_I64),
+            fn.ToI64Unsigned(fn.Add(fn.ConstI32((int)CHAR_CELLS), fn.Shl(ch, fn.ConstI32(1)))));
 
     /// <summary>
     /// Converts a NaN-boxed number (caller MUST have verified IsNumber(bits)) into ValF64.
@@ -214,6 +229,10 @@ internal static class JitIrHelpers
     public static void HeapStoreWord(IrFunctionBuilder fn, ValI32 wordIx, ValI64 bits) =>
         fn.BufStoreI64(HeapBuf, WordToByteOff(fn, wordIx), bits);
 
+    /// <summary>Creates a hoisted, bounds-checked <see cref="ValWindow"/> over <paramref name="wordCount"/> contiguous 64-bit heap words.</summary>
+    public static ValWindow HeapWindow(IrFunctionBuilder fn, ValI32 wordIx, int wordCount, bool writable = false) =>
+        fn.CheckBufWindow(HeapBuf, WordToByteOff(fn, wordIx), wordCount * 8, writable);
+
     /// <summary>Walks <paramref name="levels"/> parent links starting from lexical env cell <paramref name="envIx"/>.</summary>
     public static ValI32 EmitScopeOut(IrFunctionBuilder fn, ValI32 envIx, uint levels)
     {
@@ -242,6 +261,15 @@ internal static class JitIrHelpers
             return fn.Add(objIx, fn.ConstI32((int)encodedOffset));
         ValI64 w1 = HeapLoadWord(fn, fn.Add(objIx, fn.ConstI32(1)));
         ValI32 ovList = fn.ToI32(fn.ShrU(w1, fn.ConstI64(32)));
+        return fn.Add(ovList, fn.ConstI32((int)(encodedOffset & ~OVERFLOW_OFFSET)));
+    }
+
+    /// <summary>Computes the heap word index of an object own property offset using a 2-word header window.</summary>
+    public static ValI32 EmitOwnSlotWord(IrFunctionBuilder fn, ValI32 objIx, ValWindow objHeaderWin, uint encodedOffset)
+    {
+        if ((encodedOffset & OVERFLOW_OFFSET) == 0)
+            return fn.Add(objIx, fn.ConstI32((int)encodedOffset));
+        ValI32 ovList = fn.WindowLoadI32(objHeaderWin, 12);
         return fn.Add(ovList, fn.ConstI32((int)(encodedOffset & ~OVERFLOW_OFFSET)));
     }
 }
